@@ -18,7 +18,10 @@ const SIZE: (u32, u32) = (768, 1024);
 /// Le modèle est distillé : quatre passes suffisent, sans guidage.
 const STEPS: usize = 4;
 /// Règle du bac à sable de macOS : tout est permis, sauf le réseau.
-const NO_NETWORK: &str = "(version 1)(allow default)(deny network*)";
+/// Ni réseau, ni écriture ailleurs que dans les dossiers temporaires : le
+/// moteur ne peut donc toucher à aucune photo.
+const NO_NETWORK: &str = "(version 1)(allow default)(deny network*)(deny file-write*)\
+    (allow file-write* (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (regex #\"^/dev/\"))";
 /// Part de l'avancement attribuée au chargement des modèles, avant les passes.
 const LOADING: f32 = 0.15;
 
@@ -71,8 +74,11 @@ impl AvatarPainter for SdCli {
         };
         let (painter, reader, coder) = (file("flux")?, file("Qwen")?, file("decoder")?);
 
-        let work = std::env::temp_dir().join(format!("photodex-avatar-{}-{}", std::process::id(), RUNS.fetch_add(1, Relaxed)));
-        std::fs::create_dir_all(&work)?;
+        // Nom imprévisible et dossier neuf : un dossier préparé par un autre
+        // ne recevrait pas le portrait.
+        let moment = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+        let work = std::env::temp_dir().join(format!("photodex-avatar-{}-{}-{moment:09}", std::process::id(), RUNS.fetch_add(1, Relaxed)));
+        std::fs::create_dir(&work).context("dossier de travail du moteur")?;
         let (reference, output) = (work.join("portrait.png"), work.join("avatar.png"));
         let result = (|| {
             image::RgbaImage::from_raw(portrait.width, portrait.height, portrait.rgba.clone())
