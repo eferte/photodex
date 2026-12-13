@@ -14,8 +14,8 @@ use gpui::{Context, div, prelude::*, px, rgb, rgba};
 use std::sync::Arc;
 
 /// Fonctions à la demande, telles que les lots de modèles les nomment.
-pub(super) const SUBJECT: &str = "cutout";
-pub(super) const PICK: &str = "select";
+pub(super) const SUBJECT: &str = crate::domain::ports::feature::CUTOUT;
+pub(super) const PICK: &str = crate::domain::ports::feature::SELECT;
 
 /// Largeur des masques peints à la main quand aucun modèle n'en a fourni.
 const PAINTED_WIDTH: u32 = 1024;

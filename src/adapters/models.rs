@@ -1,7 +1,7 @@
 //! Modèles d'IA sur le disque : inventaire, téléchargement à la demande depuis
 //! Hugging Face, suppression. Une fois téléchargés, tout fonctionne hors ligne.
 
-use crate::domain::ports::{ModelPack, ModelState, ModelStore};
+use crate::domain::ports::{ModelPack, ModelState, ModelStore, feature};
 use anyhow::{Context as _, Result, bail};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -146,7 +146,7 @@ const PACKS: &[Pack] = &[
         title: "Profondeur — équilibré (recommandé)",
         purpose: "Estime le relief d'une photo pour l'effet de parallaxe. Le plus rapide des trois.",
         base: false,
-        feature: Some("depth"),
+        feature: Some(feature::DEPTH),
         reference_seconds: 0.7,
         files: &[File {
             path: "depth/model_fp16.onnx",
@@ -160,7 +160,7 @@ const PACKS: &[Pack] = &[
         title: "Profondeur — léger",
         purpose: "Le même modèle compressé : le plus petit à télécharger, un peu plus lent.",
         base: false,
-        feature: Some("depth"),
+        feature: Some(feature::DEPTH),
         reference_seconds: 1.4,
         files: &[File {
             path: "depth/model_quantized.onnx",
@@ -174,7 +174,7 @@ const PACKS: &[Pack] = &[
         title: "Profondeur — complet",
         purpose: "Le modèle d'origine, sans compression. Résultat à peine différent des deux autres.",
         base: false,
-        feature: Some("depth"),
+        feature: Some(feature::DEPTH),
         reference_seconds: 1.3,
         files: &[File {
             path: "depth/model.onnx",
@@ -188,7 +188,7 @@ const PACKS: &[Pack] = &[
         title: "Détourage du sujet principal (BiRefNet lite)",
         purpose: "Isole d'un bouton la ou les personnes au premier plan, cheveux compris.",
         base: false,
-        feature: Some("cutout"),
+        feature: Some(feature::CUTOUT),
         reference_seconds: 4.5,
         files: &[File {
             path: "cutout/model_fp16.onnx",
@@ -203,7 +203,7 @@ const PACKS: &[Pack] = &[
         purpose: "Isole la personne ou l'objet sur lequel on clique, puis affine ses bords. \
                   La durée vaut pour chaque clic ; le premier clic sur une photo prend quelques secondes.",
         base: false,
-        feature: Some("select"),
+        feature: Some(feature::SELECT),
         reference_seconds: 0.8,
         files: &[
             File {
@@ -243,7 +243,7 @@ const PACKS: &[Pack] = &[
         title: "Gomme intelligente (MI-GAN)",
         purpose: "Rebouche la zone effacée en réinventant ce qui se trouvait derrière : herbe, mur, ciel.",
         base: false,
-        feature: Some("erase"),
+        feature: Some(feature::ERASE),
         reference_seconds: 0.3,
         files: &[File {
             path: "erase/migan_pipeline_v2.onnx",
@@ -259,7 +259,7 @@ const PACKS: &[Pack] = &[
         title: "Avatar — dessin animé 3D (recommandé)",
         purpose: "Portrait façon film d'animation : grands yeux, peau lisse. Le plus ressemblant des styles rapides.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 0.5,
         files: &[File {
             path: "stylize/dctnet_3d.onnx",
@@ -273,7 +273,7 @@ const PACKS: &[Pack] = &[
         title: "Avatar — manga",
         purpose: "Portrait façon dessin animé japonais, aux couleurs douces.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 0.5,
         files: &[File {
             path: "stylize/dctnet_anime_h.onnx",
@@ -287,7 +287,7 @@ const PACKS: &[Pack] = &[
         title: "Avatar — illustration",
         purpose: "Portrait façon illustration dessinée à la main, aux contrastes marqués.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 0.5,
         files: &[File {
             path: "stylize/dctnet_handdrawn_h.onnx",
@@ -301,7 +301,7 @@ const PACKS: &[Pack] = &[
         title: "Avatar — peinture",
         purpose: "Portrait façon peinture numérique, aux traits adoucis.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 1.4,
         files: &[File {
             path: "stylize/face_paint_512_v2_0.onnx",
@@ -315,7 +315,7 @@ const PACKS: &[Pack] = &[
         title: "Avatar — croquis",
         purpose: "Portrait au crayon, en noir et blanc.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 1.0,
         files: &[File {
             path: "stylize/drawing_opensketch.onnx",
@@ -330,7 +330,7 @@ const PACKS: &[Pack] = &[
         purpose: "Repeint la personne en figurine de collection. De loin le plus beau rendu, mais lent, \
                   très gros à télécharger, et la ressemblance varie : chaque essai donne une autre proposition.",
         base: false,
-        feature: Some("avatar"),
+        feature: Some(feature::AVATAR),
         reference_seconds: 60.0,
         files: &[
             File {
@@ -361,7 +361,7 @@ const PACKS: &[Pack] = &[
         purpose: "Quatre fois plus de points de chaque côté, sans inventer de détails : les visages \
                   restent naturels. Durée pour une photo d'un million de points (1 200 × 800).",
         base: false,
-        feature: Some("upscale"),
+        feature: Some(feature::UPSCALE),
         reference_seconds: 37.0,
         files: &[File {
             path: "upscale/model_x4.onnx",
@@ -376,7 +376,7 @@ const PACKS: &[Pack] = &[
         purpose: "Deux fois plus de points de chaque côté, pour une photo déjà grande. \
                   Durée pour une photo d'un million de points (1 200 × 800).",
         base: false,
-        feature: Some("upscale"),
+        feature: Some(feature::UPSCALE),
         reference_seconds: 70.0,
         files: &[File {
             path: "upscale/model_x2.onnx",
@@ -391,7 +391,7 @@ const PACKS: &[Pack] = &[
         purpose: "Cinq fois plus rapide et très net, mais lisse la peau : les visages prennent un \
                   aspect cireux. Durée pour une photo d'un million de points (1 200 × 800).",
         base: false,
-        feature: Some("upscale"),
+        feature: Some(feature::UPSCALE),
         reference_seconds: 7.0,
         files: &[File {
             path: "upscale/realesr-general-x4v3.onnx",

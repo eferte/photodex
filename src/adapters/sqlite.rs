@@ -767,6 +767,22 @@ impl Catalog for SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn text(&self, id: MediaId) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let text = self.conn.query_row("SELECT text FROM texts WHERE media_id = ?1", [id], |r| r.get(0));
+        Ok(text.optional()?)
+    }
+
+    fn shot(&self, id: MediaId) -> Result<Option<crate::domain::tidy::Shot>> {
+        use rusqlite::OptionalExtension;
+        let shot = self.conn.query_row(
+            "SELECT id, taken_at, sharpness, brightness FROM media WHERE id = ?1",
+            [id],
+            |r| Ok(crate::domain::tidy::Shot { id: r.get(0)?, taken_at: r.get(1)?, sharpness: r.get(2)?, brightness: r.get(3)? }),
+        );
+        Ok(shot.optional()?)
+    }
+
     fn shots(&self) -> Result<Vec<crate::domain::tidy::Shot>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, taken_at, sharpness, brightness FROM media

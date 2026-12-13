@@ -100,6 +100,10 @@ pub trait Catalog {
     fn embeddings(&self) -> Result<Vec<(MediaId, Vec<f32>)>>;
     /// Le texte lu dans chaque photo qui en contient, les plus récentes d'abord.
     fn texts(&self) -> Result<Vec<(MediaId, String)>>;
+    /// Le texte lu dans la photo `id`, s'il y en a.
+    fn text(&self, id: MediaId) -> Result<Option<String>>;
+    /// Les mesures de la photo `id` (date, netteté, luminosité).
+    fn shot(&self, id: MediaId) -> Result<Option<crate::domain::tidy::Shot>>;
     /// Les médias favoris.
     fn favourites(&self) -> Result<Vec<MediaId>>;
     fn set_favourite(&mut self, ids: &[MediaId], favourite: bool) -> Result<()>;
@@ -198,6 +202,17 @@ pub enum ModelState {
     Failed(String),
 }
 
+/// Fonctions à la demande que servent les lots de modèles : le nom par
+/// lequel un lot, l'application et l'interface désignent la même fonction.
+pub mod feature {
+    pub const DEPTH: &str = "depth";
+    pub const CUTOUT: &str = "cutout";
+    pub const SELECT: &str = "select";
+    pub const ERASE: &str = "erase";
+    pub const UPSCALE: &str = "upscale";
+    pub const AVATAR: &str = "avatar";
+}
+
 /// Lot de modèles nécessaire à une fonction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPack {
@@ -272,10 +287,10 @@ pub enum Location {
 /// Emplacements choisis par l'utilisateur, relus au lancement.
 pub trait Preferences: Send + Sync {
     fn locations(&self) -> Locations;
-    /// Serveurs de modèles choisis, dans l'ordre d'essai.
     /// Variante que l'utilisateur a choisie pour une fonction à la demande.
     fn model_choice(&self, feature: &str) -> Option<String>;
     fn set_model_choice(&self, feature: &str, pack: &str) -> Result<()>;
+    /// Serveurs de modèles choisis, dans l'ordre d'essai.
     fn model_sources(&self) -> Vec<String>;
     fn set_model_sources(&self, sources: &[String]) -> Result<()>;
     /// Range l'index ou les modèles dans `dir` à partir du prochain lancement.

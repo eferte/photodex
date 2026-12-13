@@ -1,21 +1,20 @@
-//! Effet de parallaxe dans la visionneuse, et fenêtre de choix du modèle
-//! d'une fonction à la demande.
+//! Effet de parallaxe dans la visionneuse.
 
 use super::Gallery;
 use super::icons::icon_button;
-use super::settings::{action, megabytes, progress_bar, seconds};
 use super::viewer::to_render_image;
 use crate::domain::Picture;
 use crate::domain::edit;
 use crate::domain::parallax::{DepthMap, shift};
 use crate::domain::ports::{ModelPack, ModelState};
-use gpui::{Context, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, div, prelude::*, rgb, rgba};
 use std::sync::Arc;
 
-/// Fonction « relief d'une photo », telle que les lots de modèles la nomment.
-const DEPTH: &str = "depth";
-pub(super) const ERASE: &str = "erase";
-pub(super) const UPSCALE: &str = "upscale";
+use crate::domain::ports::feature;
+
+pub(super) const DEPTH: &str = feature::DEPTH;
+pub(super) const ERASE: &str = feature::ERASE;
+pub(super) const UPSCALE: &str = feature::UPSCALE;
 
 /// Effet de parallaxe en cours sur la photo affichée.
 pub struct Parallax {
@@ -25,14 +24,6 @@ pub struct Parallax {
     wanted: (f32, f32),
     /// Vrai tant qu'une vue est en cours de calcul.
     rendering: bool,
-    note: Option<String>,
-}
-
-/// Fenêtre qui propose les modèles possibles pour une fonction.
-pub struct Chooser {
-    feature: &'static str,
-    /// Modèle choisi, en cours de téléchargement : la fonction démarre dès qu'il est là.
-    awaited: Option<&'static str>,
     note: Option<String>,
 }
 
@@ -66,54 +57,8 @@ impl Gallery {
         }
     }
 
-    pub(super) fn open_chooser(&mut self, feature: &'static str, cx: &mut Context<Self>) {
-        self.chooser = Some(Chooser { feature, awaited: None, note: None });
-        cx.notify();
-    }
-
-    pub(super) fn close_chooser(&mut self, cx: &mut Context<Self>) -> bool {
-        cx.notify();
-        self.chooser.take().is_some()
-    }
-
-    /// L'utilisateur a choisi un modèle : on le retient, et on le télécharge s'il manque.
-    pub(super) fn pick_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let chosen = self.library.choose_model(id);
-        if let Some(chooser) = &mut self.chooser {
-            match chosen {
-                Ok(()) => chooser.awaited = Some(id),
-                Err(err) => chooser.note = Some(super::words::said(&err)),
-            }
-        }
-        self.packs = self.library.model_packs();
-        self.resume_chooser(cx);
-        cx.notify();
-    }
-
-    /// Lance la fonction dès que le modèle choisi est installé.
-    pub(super) fn resume_chooser(&mut self, cx: &mut Context<Self>) {
-        let Some(Chooser { feature, awaited: Some(awaited), .. }) = self.chooser else { return };
-        let installed = |pack: &ModelPack| pack.id == awaited && pack.state == ModelState::Installed;
-        if !self.packs.iter().any(installed) {
-            return;
-        }
-        self.chooser = None;
-        if self.viewer.current().is_none() {
-            return;
-        }
-        match feature {
-            DEPTH => self.start_parallax(cx),
-            super::cutout::SUBJECT => self.cut_subject(cx),
-            ERASE => self.viewer.smart_erase = true,
-            UPSCALE => self.save_upscaled(cx),
-            super::avatar::AVATAR => self.restyle_avatar(cx),
-            // Sélection au clic : le modèle est prêt, à l'utilisateur de cliquer.
-            _ => cx.notify(),
-        }
-    }
-
     /// Calcule le relief de la photo affichée, puis montre l'effet.
-    fn start_parallax(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_parallax(&mut self, cx: &mut Context<Self>) {
         let viewer = &mut self.viewer;
         let (Some(id), Some(source)) = (viewer.current(), viewer.erased.clone().or_else(|| viewer.source.clone()))
         else {
@@ -267,128 +212,6 @@ impl Gallery {
                             .on_click(cx.listener(|this, _, _, cx| this.export_parallax(cx))),
                     )
                 }),
-        )
-    }
-
-    fn render_choice(&self, pack: &ModelPack, awaited: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let id = pack.id;
-        let pick = |label: &'static str, cx: &mut Context<Self>| {
-            action(("pick", pack.size as usize), label)
-                .bg(rgb(0x2f4f7f))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_model(id, cx)))
-        };
-        let state = match &pack.state {
-            ModelState::Installed => div().child(pick("Utiliser", cx)),
-            ModelState::Missing => div().child(pick("Télécharger et utiliser", cx)),
-            ModelState::Downloading(progress) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(progress_bar(*progress))
-                .child(format!("{:.0} %", progress * 100.0)),
-            ModelState::Failed(reason) => div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap_1()
-                .child(pick("Réessayer", cx))
-                .child(div().text_xs().text_color(rgb(0xe07a7a)).child(reason.clone())),
-        };
-        let duration = match self.library.machine() {
-            Some(machine) => {
-                format!("environ {} par photo sur ce poste", seconds(machine.estimate(pack.reference_seconds)))
-            }
-            None => "durée en cours d'estimation".to_string(),
-        };
-        let installed = if pack.state == ModelState::Installed { " · déjà téléchargé" } else { "" };
-        let source = self.library.model_sources().into_iter().next().unwrap_or_default();
-        let addresses = pack.files.iter().map(|file| {
-            div()
-                .text_xs()
-                .text_color(rgb(0x6f8fb0))
-                .child(format!("{}/{file}", source.trim_end_matches('/')))
-        });
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(if awaited { rgb(0x4a8fe0) } else { rgb(0x3a3a3a) })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(pack.title)
-                    .child(div().text_color(rgb(0xc0c0c0)).child(format!(
-                        "{} · {duration}{installed}",
-                        megabytes(pack.size)
-                    )))
-                    .child(div().text_xs().text_color(rgb(0x909090)).child(pack.purpose))
-                    .children(addresses),
-            )
-            .child(state)
-    }
-
-    /// Fenêtre de choix du modèle, par-dessus tout le reste.
-    pub(super) fn render_chooser(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let chooser = self.chooser.as_ref()?;
-        let choices: Vec<_> = self
-            .packs
-            .iter()
-            .filter(|pack| pack.feature == Some(chooser.feature))
-            .map(|pack| self.render_choice(pack, chooser.awaited == Some(pack.id), cx))
-            .collect();
-        let waiting = chooser.awaited.map(|_| "La fonction démarrera dès la fin du téléchargement.");
-        Some(
-            div()
-                .id("chooser")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .bg(rgba(0x000000b0))
-                .child(super::scroll::scrolled(
-                    div()
-                        .id("chooser-card")
-                        .w(px(680.0))
-                        .max_w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0x202020))
-                        .border_1()
-                        .border_color(rgb(0x4a4a4a))
-                        .child(div().text_base().child(match chooser.feature {
-                            UPSCALE => "Quel agrandissement ?",
-                            _ => "Cette fonction a besoin d'un modèle d'IA",
-                        }))
-                        .child(div().text_color(rgb(0x909090)).child(
-                            "Il est téléchargé une fois, vérifié, puis tout se calcule sur ce poste. \
-                             Vous pourrez en changer ou le supprimer plus tard.",
-                        ))
-                        .children(choices)
-                        .children(chooser.note.clone().map(|note| div().text_color(rgb(0xe07a7a)).child(note)))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().flex_1().text_color(rgb(0x909090)).children(waiting))
-                                .child(action("chooser-close", "Fermer").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.close_chooser(cx);
-                                    },
-                                ))),
-                        ),
-                    &self.dialog_scroll,
-                )),
         )
     }
 }

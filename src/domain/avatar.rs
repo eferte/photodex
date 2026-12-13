@@ -247,8 +247,11 @@ impl Looks {
 }
 
 /// La consigne `template` où `{qui}` est remplacé par la description de la personne.
+///
+/// Les chevrons sont retirés : le moteur y lit des ordres (`<lora:…>`) qui
+/// lui feraient charger d'autres fichiers que ceux du lot.
 pub fn instruction(template: &str, who: &str) -> String {
-    template.replace(WHO, who)
+    template.replace(WHO, who).replace(['<', '>'], "")
 }
 
 /// Carré `(x, y, côté)` en points, centré sur le visage `face` (cadre
@@ -324,5 +327,11 @@ mod tests {
         let cut = portrait(&picture, None);
         assert_eq!((cut.width, cut.height), (2, 2));
         assert_eq!(cut.rgba[..4], [4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn an_instruction_cannot_carry_orders_to_the_engine() {
+        let said = instruction("portrait of {qui}", "a girl <lora:other:1>");
+        assert!(!said.contains('<') && !said.contains('>'));
     }
 }

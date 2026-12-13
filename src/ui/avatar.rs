@@ -14,7 +14,7 @@ use gpui::{Context, div, prelude::*, rgb, rgba};
 use std::sync::Arc;
 
 /// Fonction « avatar », telle que les lots de modèles la nomment.
-pub(super) const AVATAR: &str = "avatar";
+pub(super) const AVATAR: &str = crate::domain::ports::feature::AVATAR;
 
 /// Avatar en cours sur la photo affichée.
 pub struct Avatar {

@@ -1,6 +1,7 @@
 //! Interface GPUI : adaptateur « pilotant » qui ne parle qu'à [`Library`].
 
 mod avatar;
+mod chooser;
 mod cutout;
 mod editor;
 mod icons;
@@ -36,7 +37,7 @@ use thumbs::{Source, ThumbCache};
 /// Largeur visée d'une vignette quand le nombre de colonnes est automatique.
 const AUTO_CELL: f32 = 180.0;
 const MAX_COLUMNS: usize = 24;
-/// Nombre de points de l'indicateur de recherche.
+/// Réglage où est gardé le nombre de colonnes choisi.
 const COLUMNS_SETTING: &str = "grid.columns";
 
 pub use icons::Assets;
@@ -80,7 +81,7 @@ pub struct Gallery {
     /// État des modèles d'IA, pour le bandeau de téléchargement et les réglages.
     packs: Vec<ModelPack>,
     /// Fenêtre de choix d'un modèle, quand une fonction en demande un.
-    chooser: Option<parallax::Chooser>,
+    chooser: Option<chooser::Chooser>,
     /// Zone des vignettes : une seule étape de tabulation, les flèches y
     /// déplacent le curseur.
     grid_focus: FocusHandle,

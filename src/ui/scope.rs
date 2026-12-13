@@ -357,3 +357,15 @@ fn marks(groups: &[Vec<MediaId>]) -> HashMap<MediaId, Mark> {
     });
     marked.collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_of_each_burst_is_the_best_and_bursts_alternate() {
+        let marks = marks(&[vec![1, 2], vec![3], vec![4, 5]]);
+        assert!(marks[&1].best && !marks[&2].best && marks[&3].best && marks[&4].best);
+        assert!(!marks[&1].odd && marks[&3].odd && !marks[&5].odd);
+    }
+}

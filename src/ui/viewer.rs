@@ -55,8 +55,8 @@ pub struct Viewer {
     /// Trait de gomme en cours de tracé.
     pub(super) stroke: Option<Stroke>,
     /// États de retouche précédents (pour annuler) et annulés (pour rétablir).
-    undone: Vec<(Adjustments, Vec<Stroke>)>,
-    redone: Vec<(Adjustments, Vec<Stroke>)>,
+    earlier: Vec<(Adjustments, Vec<Stroke>)>,
+    later: Vec<(Adjustments, Vec<Stroke>)>,
     /// Vrai quand glisser sur la photo passe la gomme.
     pub(super) erasing: bool,
     /// Vrai quand la gomme réinvente le fond avec un modèle au lieu d'étaler les alentours.
@@ -109,8 +109,8 @@ impl Viewer {
             strokes: Vec::new(),
             kept: (Adjustments::default(), 0),
             stroke: None,
-            undone: Vec::new(),
-            redone: Vec::new(),
+            earlier: Vec::new(),
+            later: Vec::new(),
             erasing: false,
             smart_erase: false,
             brush: 20,
@@ -218,8 +218,8 @@ impl Gallery {
         viewer.strokes.clear();
         viewer.kept = (Adjustments::default(), 0);
         viewer.stroke = None;
-        viewer.undone.clear();
-        viewer.redone.clear();
+        viewer.earlier.clear();
+        viewer.later.clear();
         viewer.erasing = false;
         viewer.parallax = None;
         viewer.cutout = None;
@@ -316,15 +316,15 @@ impl Gallery {
     /// Mémorise l'état des retouches avant un changement, pour pouvoir l'annuler.
     pub(super) fn remember(&mut self) {
         let viewer = &mut self.viewer;
-        viewer.undone.push((viewer.adjustments, viewer.strokes.clone()));
-        viewer.redone.clear();
+        viewer.earlier.push((viewer.adjustments, viewer.strokes.clone()));
+        viewer.later.clear();
     }
 
     /// Annule la dernière retouche, ou la rétablit si `redo`.
     pub(super) fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
         let viewer = &mut self.viewer;
         let (from, to) =
-            if redo { (&mut viewer.redone, &mut viewer.undone) } else { (&mut viewer.undone, &mut viewer.redone) };
+            if redo { (&mut viewer.later, &mut viewer.earlier) } else { (&mut viewer.earlier, &mut viewer.later) };
         let Some((adjustments, strokes)) = from.pop() else { return };
         to.push((viewer.adjustments, std::mem::replace(&mut viewer.strokes, strokes)));
         viewer.adjustments = adjustments;
@@ -341,8 +341,8 @@ impl Gallery {
         let Some(source) = viewer.source.clone() else { return };
         let (base, strokes) = match fresh {
             Some(stroke) => {
-                viewer.undone.push((viewer.adjustments, viewer.strokes.clone()));
-                viewer.redone.clear();
+                viewer.earlier.push((viewer.adjustments, viewer.strokes.clone()));
+                viewer.later.clear();
                 viewer.strokes.push(stroke.clone());
                 (viewer.erased.clone().unwrap_or(source), vec![stroke])
             }
@@ -377,7 +377,6 @@ impl Gallery {
         .detach();
     }
 
-    /// Passe à la photo précédente (`-1`) ou suivante (`1`) de la grille.
     /// Ouvre ou ferme le panneau d'informations de la photo.
     fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.viewer.info = match (self.viewer.info.take(), self.viewer.current) {
@@ -465,6 +464,7 @@ impl Gallery {
         cx.notify();
     }
 
+    /// Passe à la photo précédente (`-1`) ou suivante (`1`) de la grille.
     fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.viewer.current else { return };
         let Some(position) = self.ids.iter().position(|&id| id == current) else { return };
@@ -698,7 +698,7 @@ impl Gallery {
         match self.viewer.face_name.on_key(event, cx) {
             KeyOutcome::Submitted => match naming {
                 Naming::Known(face) => {
-                    if let Err(err) = self.catalog.name_face(face, &self.viewer.face_name.text) {
+                    if let Err(err) = self.library.name_face(face, &self.viewer.face_name.text) {
                         self.report("L'enregistrement du nom", &err);
                     }
                     self.faces_changed(cx);

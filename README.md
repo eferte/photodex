@@ -43,7 +43,8 @@ empreinte SHA-256. `photodex --shipped-models` affiche ceux qui sont livrés.
 | Gomme intelligente | MI-GAN | oui |
 | Agrandissement | RealPLKSR ×2 et ×4, Real-ESRGAN | oui |
 | Avatars rapides | DCT-Net (3D, manga, illustration), face paint, croquis | oui |
-| Avatar figurine | FLUX.2 klein 4B, Qwen3 4B, décodeur FLUX.2 | non, à la demande |
+| Avatars peints (figurine, pâte à modeler, briques, peluche, BD, caricature, huile, film d'animation) | FLUX.2 klein 4B, Qwen3 4B, décodeur FLUX.2 | non, à la demande |
+| Avatars instantanés (pixel art, pop art, affiche) | aucun modèle | — |
 
 ## Fabriquer le livrable Mac
 
@@ -93,10 +94,20 @@ au premier essai. Deux points connus :
   la liste.
 - Le moteur des avatars est le seul programme tiers lancé. Il est compilé
   depuis les sources à une version figée, sans chiffrement réseau, et lancé
-  sur Mac dans un bac à sable qui lui interdit tout accès réseau.
+  sur Mac dans un bac à sable qui lui interdit tout accès réseau et toute
+  écriture hors des dossiers temporaires : il ne peut pas toucher aux photos.
+- À chaque lancement, l'empreinte des modèles installés est revérifiée (une
+  seule fois par fichier inchangé) ; un fichier qui ne correspond pas est mis
+  de côté et n'est jamais chargé.
 - Les photos originales ne sont jamais modifiées : retouches, détourages,
   agrandissements et avatars sont enregistrés en copie, à côté de l'original.
   La suppression envoie les fichiers à la corbeille du système.
+
+## Fabrication automatique
+
+À chaque envoi sur GitHub, `.github/workflows/build.yml` lance les tests puis
+fabrique les deux livrables (Mac Apple Silicon et PC Windows), proposés en
+téléchargement sur la page de l'exécution.
 
 ## Développer
 

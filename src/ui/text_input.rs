@@ -121,8 +121,8 @@ pub struct TextInput {
     scroll: Rc<Cell<f32>>,
     dragging: Rc<Cell<bool>>,
     /// États précédents, pour annuler, et états annulés, pour rétablir.
-    undone: History,
-    redone: History,
+    earlier: History,
+    later: History,
 }
 
 type History = Vec<(String, Caret)>;
@@ -139,8 +139,8 @@ impl TextInput {
             bounds: Rc::default(),
             scroll: Rc::default(),
             dragging: Rc::default(),
-            undone: Vec::new(),
-            redone: Vec::new(),
+            earlier: Vec::new(),
+            later: Vec::new(),
         }
     }
 
@@ -174,7 +174,7 @@ impl TextInput {
         // Annuler (Cmd+Z), rétablir (Cmd+Maj+Z, ou Ctrl+Y hors Mac).
         let redo = shortcut && (keystroke.key == "z" && modifiers.shift || keystroke.key == "y" && !mac);
         if redo || shortcut && keystroke.key == "z" {
-            let (from, to) = if redo { (&mut self.redone, &mut self.undone) } else { (&mut self.undone, &mut self.redone) };
+            let (from, to) = if redo { (&mut self.later, &mut self.earlier) } else { (&mut self.earlier, &mut self.later) };
             if let Some((text, restored)) = from.pop() {
                 to.push((std::mem::replace(&mut self.text, text), caret));
                 self.settle(restored);
@@ -260,11 +260,11 @@ impl TextInput {
             },
         };
         if self.text != before {
-            self.undone.push((before, self.caret.get()));
-            if self.undone.len() > HISTORY {
-                self.undone.remove(0);
+            self.earlier.push((before, self.caret.get()));
+            if self.earlier.len() > HISTORY {
+                self.earlier.remove(0);
             }
-            self.redone.clear();
+            self.later.clear();
         }
         self.settle(caret);
         outcome

@@ -4,6 +4,7 @@ use crate::domain::cutout::{self, Click, Mask};
 use crate::domain::faces::Groups;
 use crate::domain::parallax::DepthMap;
 use crate::domain::edit::{self, Adjustments, Stroke};
+use crate::domain::ports::feature;
 use crate::domain::ports::{
     Analyzer, AvatarPainter, ImageEncoder, Catalog, DepthEstimator, Stylizer, FaceReader, Inpainter, ObjectPicker, SubjectCutter, Upscaler, ImageFiles, Location, Locations, Machine, MediaSource, ModelPack,
     ModelState, ModelStore, Preferences, TextEncoder,
@@ -24,7 +25,6 @@ const BATCH: usize = 64;
 const GROUP_EVERY: usize = 5;
 /// Nombre de résultats renvoyés par une recherche.
 const SEARCH_LIMIT: usize = 300;
-/// Taille maximale d'une photo agrandie, en points : au-delà, mémoire et durée explosent.
 /// Dossier des modèles d'avatar qui peignent d'après une consigne.
 const PAINTED: &str = "avatar/";
 /// Proximité minimale et nombre de photos montrées comme ressemblantes.
@@ -33,6 +33,7 @@ const SIMILAR_COUNT: usize = 120;
 /// Proximité des empreintes au-delà de laquelle deux photos prises coup sur
 /// coup montrent la même scène.
 const ALIKE: f32 = 0.9;
+/// Taille maximale d'une photo agrandie, en points : au-delà, mémoire et durée explosent.
 const MAX_UPSCALED: u64 = 120_000_000;
 
 /// Ouvre une connexion au catalogue ; chaque thread utilise la sienne.
@@ -213,15 +214,15 @@ impl Library {
 
     /// Relief de `picture`, par le modèle de profondeur retenu.
     pub fn depth(&self, picture: &Picture) -> Result<DepthMap> {
-        self.depth.depth(Path::new(self.model_files("depth")?[0]), picture)
+        self.depth.depth(Path::new(self.model_files(feature::DEPTH)?[0]), picture)
     }
 
     /// Sujet principal de `picture`.
     pub fn cut_subject(&self, picture: &Picture) -> Result<Mask> {
-        let subject = self.cutter.subject(Path::new(self.model_files("cutout")?[0]), picture)?;
+        let subject = self.cutter.subject(Path::new(self.model_files(feature::CUTOUT)?[0]), picture)?;
         // Le modèle d'affinage vient avec la sélection au clic : sans lui, le
         // contour reste tel quel.
-        match self.model_files("select") {
+        match self.model_files(feature::SELECT) {
             Ok(files) => self.picker.refine(&files, picture, &subject),
             Err(_) => Ok(subject),
         }
@@ -229,12 +230,12 @@ impl Library {
 
     /// `mask` aux bords affinés d'après la photo : cheveux, contours flous.
     pub fn refine_mask(&self, picture: &Picture, mask: &Mask) -> Result<Mask> {
-        self.picker.refine(&self.model_files("select")?, picture, mask)
+        self.picker.refine(&self.model_files(feature::SELECT)?, picture, mask)
     }
 
     /// Objet de `picture` que désignent les clics, bords affinés.
     pub fn pick_object(&self, picture: &Picture, clicks: &[Click]) -> Result<Mask> {
-        self.picker.pick(&self.model_files("select")?, picture, clicks)
+        self.picker.pick(&self.model_files(feature::SELECT)?, picture, clicks)
     }
 
     /// `picture` après passage de la gomme. `smart` : par le modèle, qui
@@ -243,7 +244,7 @@ impl Library {
         if !smart || strokes.is_empty() {
             return Ok(edit::erase(picture, strokes));
         }
-        let files = self.model_files("erase")?;
+        let files = self.model_files(feature::ERASE)?;
         // Un trait à la fois : le modèle travaille sur la zone qui entoure le
         // trou, et deux trous éloignés lui feraient voir toute la photo de loin.
         let mut erased = self.inpainter.fill(
@@ -278,7 +279,7 @@ impl Library {
         smart: bool,
         adjustments: &Adjustments,
     ) -> Result<PathBuf> {
-        let files = self.model_files("upscale")?;
+        let files = self.model_files(feature::UPSCALE)?;
         let model = Path::new(files[0]);
         let factor = self.upscaler.factor(model)?;
         let picture = self.edited(id, strokes, smart, adjustments)?;
@@ -303,19 +304,19 @@ impl Library {
     fn beside(&self, id: MediaId, suffix: &str, extension: &str) -> Result<(String, PathBuf)> {
         let original = self.catalog()?.media_path(id)?;
         let stem = original.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let path = (1..)
+        let path = (1..10_000)
             .map(|n| match n {
                 1 => original.with_file_name(format!("{stem}_{suffix}.{extension}")),
                 n => original.with_file_name(format!("{stem}_{suffix}{n}.{extension}")),
             })
             .find(|path| !self.source.is_available(path))
-            .expect("la suite des noms est infinie");
+            .context("aucun nom libre à côté de l'original")?;
         Ok((stem, path))
     }
 
     /// Vrai si le style d'avatar retenu donne une autre proposition à chaque essai.
     pub fn avatar_varies(&self) -> bool {
-        self.model_files("avatar").is_ok_and(|files| files[0].starts_with(PAINTED))
+        self.model_files(feature::AVATAR).is_ok_and(|files| files[0].starts_with(PAINTED))
     }
 
     /// Ce que le lecteur d'images voit de la personne du portrait : âge et
@@ -355,7 +356,7 @@ impl Library {
             *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             return Ok((effect.apply(&portrait), None));
         }
-        let files = self.model_files("avatar")?;
+        let files = self.model_files(feature::AVATAR)?;
         if !files[0].starts_with(PAINTED) {
             return Ok((self.stylizer.stylize(Path::new(files[0]), &portrait)?, None));
         }
@@ -498,6 +499,14 @@ impl Library {
         merge_lookalikes(catalog.as_mut())
     }
 
+    /// Donne un nom au visage `face` ; comme pour un visage entouré à la
+    /// main, les groupes d'inconnus qui lui ressemblent nettement le rejoignent.
+    pub fn name_face(&self, face: crate::domain::FaceId, name: &str) -> Result<()> {
+        let mut catalog = self.catalog()?;
+        catalog.name_face(face, name)?;
+        merge_lookalikes(catalog.as_mut())
+    }
+
     /// Enregistre, à côté de l'original, une copie JPEG en pleine définition
     /// avec la gomme et les retouches appliquées. L'original n'est jamais modifié.
     pub fn export_edited(
@@ -507,16 +516,8 @@ impl Library {
         smart: bool,
         adjustments: &Adjustments,
     ) -> Result<PathBuf> {
-        let original = self.catalog()?.media_path(id)?;
         let edited = self.edited(id, strokes, smart, adjustments)?;
-        let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-        let copy = (1..)
-            .map(|n| match n {
-                1 => original.with_file_name(format!("{stem}_retouche.jpg")),
-                n => original.with_file_name(format!("{stem}_retouche{n}.jpg")),
-            })
-            .find(|path| !self.source.is_available(path))
-            .expect("la suite des noms est infinie");
+        let (_, copy) = self.beside(id, "retouche", "jpg")?;
         self.images.save_jpeg(&edited, &copy)?;
         self.refresh();
         Ok(copy)
@@ -611,10 +612,10 @@ impl Library {
             details.push(("Taille".to_string(), format!("{:.1} Mo", file.len() as f64 / 1e6)));
         }
         details.extend(self.images.details(&path));
-        if let Some(shot) = catalog.shots()?.into_iter().find(|shot| shot.id == id) {
+        if let Some(shot) = catalog.shot(id)? {
             details.extend(shot.sharpness.map(|sharpness| ("Netteté mesurée".to_string(), format!("{sharpness:.0}"))));
         }
-        if let Some((_, text)) = catalog.texts()?.into_iter().find(|(other, _)| *other == id) {
+        if let Some(text) = catalog.text(id)? {
             details.push(("Texte lu dans la photo".to_string(), text.replace('\n', " · ")));
         }
         Ok(details)
