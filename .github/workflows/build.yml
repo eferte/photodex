@@ -1,0 +1,65 @@
+# Construit Photodex pour Mac et pour Windows, et dépose les deux livrables
+# dans les « Artifacts » de l'exécution.
+#
+# Les modèles d'IA ne sont pas dans les livrables : l'application télécharge
+# au premier lancement ceux de sa liste fermée, et vérifie leur empreinte.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Le workflow lit le dépôt et rien d'autre.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: Mac (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      # La version de Rust est celle de rust-toolchain.toml.
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Moteur des avatars
+        run: scripts/build-engine.sh "$RUNNER_TEMP/engines"
+      - name: Application
+        run: scripts/package-mac.sh
+        env:
+          PHOTODEX_ENGINE: ${{ runner.temp }}/engines/sd-cli
+          PHOTODEX_MODELS: ${{ runner.temp }}/models
+      # ditto garde la signature et les droits d'exécution, que zip perdrait.
+      - name: Archive
+        run: ditto -c -k --keepParent dist/Photodex.app Photodex-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Photodex-mac
+          path: Photodex-mac.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Application et moteur des avatars
+        shell: pwsh
+        run: scripts\build-windows.ps1
+        env:
+          PHOTODEX_MODELS: ${{ runner.temp }}\models
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Photodex-windows
+          path: dist/Photodex
+          if-no-files-found: error

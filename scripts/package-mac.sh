@@ -2,9 +2,9 @@
 # Fabrique dist/Photodex.app : l'application, le moteur des avatars et les
 # modèles à livrer (tous sauf FLUX, trop gros, qui se télécharge à la demande).
 #
-# Prérequis : les modèles sont déjà dans le dossier de données (une première
-# utilisation de l'application les y a mis) et le moteur est compilé
-# (scripts/build-engine.sh).
+# Prérequis : le moteur est compilé (scripts/build-engine.sh). Les modèles
+# présents dans le dossier de données sont livrés ; les absents seront
+# téléchargés par l'application à son premier lancement.
 # Usage : scripts/package-mac.sh
 set -eu
 cd "$(dirname "$0")/.."
@@ -22,8 +22,12 @@ cp "$ENGINE" "$APP/Contents/MacOS/engines/sd-cli"
 
 # Seuls les fichiers de la liste de l'application sont livrés.
 target/release/photodex --shipped-models | while read -r file; do
-    mkdir -p "$APP/Contents/Resources/models/$(dirname "$file")"
-    cp "$MODELS/$file" "$APP/Contents/Resources/models/$file"
+    if [ -f "$MODELS/$file" ]; then
+        mkdir -p "$APP/Contents/Resources/models/$(dirname "$file")"
+        cp "$MODELS/$file" "$APP/Contents/Resources/models/$file"
+    else
+        echo "modèle absent, il sera téléchargé au premier lancement : $file" >&2
+    fi
 done
 
 cat > "$APP/Contents/Info.plist" <<PLIST
