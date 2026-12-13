@@ -62,7 +62,7 @@ impl AvatarPainter for SdCli {
         portrait: &Picture,
         instruction: &str,
         seed: u64,
-        progress: &(dyn Fn(f32) + Sync),
+        progress: &(dyn Fn(f32) -> bool + Sync),
     ) -> Result<Picture> {
         ensure!(self.engine.is_file(), "le moteur de dessin est absent : {}", self.engine.display());
         let file = |part: &str| {
@@ -98,7 +98,7 @@ impl AvatarPainter for SdCli {
             // Le moteur réécrit sa ligne d'avancement sur place : on lit au fil
             // de l'eau, sans attendre de fin de ligne.
             let mut stdout = child.stdout.take().context("sortie du moteur")?;
-            let (mut log, mut chunk) = (String::new(), [0u8; 512]);
+            let (mut log, mut chunk, mut reached) = (String::new(), [0u8; 512], 0f32);
             loop {
                 let read = stdout.read(&mut chunk)?;
                 if read == 0 {
@@ -106,7 +106,12 @@ impl AvatarPainter for SdCli {
                 }
                 log.push_str(&String::from_utf8_lossy(&chunk[..read]));
                 if let Some(done) = log.rsplit(['\r', '\n']).find_map(step) {
-                    progress(LOADING + (1.0 - LOADING) * done as f32 / (STEPS + 1) as f32);
+                    reached = LOADING + (1.0 - LOADING) * done as f32 / (STEPS + 1) as f32;
+                }
+                if !progress(reached) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("dessin interrompu");
                 }
                 // Seule la fin du journal sert, pour l'avancement et les erreurs.
                 if log.len() > 8192 {
@@ -137,6 +142,25 @@ mod tests {
     }
 
     /// Essai manuel : peint la figurine du visage d'une photo.
+    /// Essai manuel des effets sans modèle : `PHOTODEX_SAMPLES="photo.jpg@x,y,l,h" PHOTODEX_OUT=dossier cargo test --release draws_the_effects -- --ignored`
+    #[test]
+    #[ignore = "nécessite une image"]
+    fn draws_the_effects() {
+        use crate::adapters::imaging::LocalImages;
+        use crate::domain::ports::ImageFiles;
+        use crate::domain::{avatar, effects::Effect};
+        let var = |name: &str| std::env::var(name).unwrap();
+        let sample = var("PHOTODEX_SAMPLES");
+        let (path, face) = sample.split_once('@').unwrap();
+        let f: Vec<f32> = face.split(',').map(|v| v.parse().unwrap()).collect();
+        let portrait = avatar::portrait(&LocalImages.load(Path::new(path), 2560).unwrap(), Some([f[0], f[1], f[2], f[3]]));
+        for effect in Effect::ALL {
+            let out = Path::new(&var("PHOTODEX_OUT")).join(format!("{}.png", effect.word()));
+            let _ = std::fs::remove_file(&out);
+            LocalImages.save_png(&effect.apply(&portrait), &out).unwrap();
+        }
+    }
+
     /// `PHOTODEX_SAMPLES="photo.jpg@x,y,l,h" PHOTODEX_OUT=dossier cargo test --release paints_a_figurine -- --ignored --nocapture`
     #[test]
     #[ignore = "nécessite le moteur, les modèles et une image"]
@@ -149,6 +173,7 @@ mod tests {
         let painter = SdCli::new(&home.join("models"), &[home.join("engines")]);
         let flux = std::env::var("PHOTODEX_FLUX").unwrap_or("avatar/flux-2-klein-4b-Q4_0.gguf".into());
         let files = [flux.as_str(), "avatar/Qwen3-4B-Q4_0.gguf", "avatar/full_encoder_small_decoder.safetensors"];
+        let scene = std::env::var("PHOTODEX_SCENE").ok().and_then(|word| avatar::Scene::from_word(&word)).unwrap_or(avatar::Scene::Figurine);
         for (n, sample) in var("PHOTODEX_SAMPLES").split_whitespace().enumerate() {
             let (path, face) = sample.split_once('@').unwrap();
             let f: Vec<f32> = face.split(',').map(|v| v.parse().unwrap()).collect();
@@ -156,10 +181,10 @@ mod tests {
             let portrait = avatar::portrait(&picture, Some([f[0], f[1], f[2], f[3]]));
             let started = std::time::Instant::now();
             let painted = painter
-                .paint(&files, &portrait, &avatar::instruction(avatar::FIGURINE, &var("PHOTODEX_WHO")), 1, &|done| println!("avancement {done:.2}"))
+                .paint(&files, &portrait, &avatar::instruction(&scene.template(), &var("PHOTODEX_WHO")), 1, &|done| { println!("avancement {done:.2}"); true })
                 .unwrap();
             println!("figurine {}×{} : {:?}", painted.width, painted.height, started.elapsed());
-            let out = Path::new(&var("PHOTODEX_OUT")).join(format!("figurine{n}.png"));
+            let out = Path::new(&var("PHOTODEX_OUT")).join(format!("{}{n}.png", scene.word()));
             let _ = std::fs::remove_file(&out);
             LocalImages.save_png(&painted, &out).unwrap();
         }

@@ -8,6 +8,7 @@ pub mod faces;
 pub mod parallax;
 pub mod ports;
 pub mod search;
+pub mod effects;
 pub mod tidy;
 pub mod timeline;
 

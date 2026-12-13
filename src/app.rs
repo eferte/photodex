@@ -63,6 +63,8 @@ pub struct Library {
     painter: Box<dyn AvatarPainter>,
     /// Avancement, de 0 à 1, du long calcul en cours (agrandissement).
     task: Mutex<Option<f32>>,
+    /// Numéro du dernier avatar demandé : un dessin plus ancien s'interrompt.
+    avatar_run: std::sync::atomic::AtomicU64,
     models: Box<dyn ModelStore>,
     preferences: Box<dyn Preferences>,
     /// Puissance du poste, une fois mesurée.
@@ -111,6 +113,7 @@ impl Library {
             image_encoder,
             painter,
             task: Mutex::new(None),
+            avatar_run: std::sync::atomic::AtomicU64::new(0),
             models,
             preferences,
             machine: std::sync::OnceLock::new(),
@@ -341,8 +344,17 @@ impl Library {
         kind: Option<Kind>,
         tied: bool,
         attempt: u64,
+        effect: Option<crate::domain::effects::Effect>,
     ) -> Result<(Picture, Option<Kind>)> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let run = self.avatar_run.fetch_add(1, SeqCst) + 1;
         let portrait = avatar::portrait(picture, face);
+        // Un effet sans modèle se calcule sur le portrait, quel que soit le style retenu.
+        if let Some(effect) = effect {
+            // Un dessin long interrompu par cette demande n'avance plus.
+            *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return Ok((effect.apply(&portrait), None));
+        }
         let files = self.model_files("avatar")?;
         if !files[0].starts_with(PAINTED) {
             return Ok((self.stylizer.stylize(Path::new(files[0]), &portrait)?, None));
@@ -357,8 +369,17 @@ impl Library {
             (_, kind) => kind.map_or("person", Kind::word).to_string(),
         };
         let instruction = avatar::instruction(template, &who);
-        let painted = self.painter.paint(&files, &portrait, &instruction, attempt, &|progress| set(Some(progress)));
-        set(None);
+        // Une autre demande d'avatar est arrivée : ce dessin ne sert plus.
+        let wanted = || self.avatar_run.load(SeqCst) == run;
+        let painted = self.painter.paint(&files, &portrait, &instruction, attempt, &|progress| {
+            if wanted() {
+                set(Some(progress));
+            }
+            wanted()
+        });
+        if wanted() {
+            set(None);
+        }
         Ok((painted?, kind))
     }
 

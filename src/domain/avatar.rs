@@ -55,6 +55,106 @@ pub const FIGURINE: &str = "Turn the person in this photo, a {qui}, into a full-
     hand-painted resin, studio product photo on a pure white background. Copy exactly from the photo: the face, \
     the hairstyle, the hair colour, the skin tone, the expression and the clothes. Add nothing that is not in the photo.";
 
+/// Ce que le modèle génératif fait de la personne.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Scene {
+    Figurine,
+    Clay,
+    Bricks,
+    Plush,
+    Comic,
+    Caricature,
+    Oil,
+    Cartoon,
+}
+
+/// Fin commune des consignes : ce que le modèle doit reprendre de la photo.
+const KEEP: &str = "Copy exactly from the photo: the hairstyle, the hair colour, the skin tone, the glasses if \
+    there are any, the expression and the clothes. Add nothing that is not in the photo.";
+
+impl Scene {
+    pub const ALL: [Scene; 8] = [
+        Scene::Figurine,
+        Scene::Clay,
+        Scene::Bricks,
+        Scene::Plush,
+        Scene::Comic,
+        Scene::Caricature,
+        Scene::Oil,
+        Scene::Cartoon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scene::Figurine => "Figurine",
+            Scene::Clay => "Pâte à modeler",
+            Scene::Bricks => "Jouet en briques",
+            Scene::Plush => "Peluche",
+            Scene::Comic => "Super-héros",
+            Scene::Caricature => "Caricature",
+            Scene::Oil => "Portrait ancien",
+            Scene::Cartoon => "Film d'animation",
+        }
+    }
+
+    /// Nom sous lequel le choix est mémorisé.
+    pub fn word(self) -> &'static str {
+        match self {
+            Scene::Figurine => "figurine",
+            Scene::Clay => "pate",
+            Scene::Bricks => "briques",
+            Scene::Plush => "peluche",
+            Scene::Comic => "heros",
+            Scene::Caricature => "caricature",
+            Scene::Oil => "ancien",
+            Scene::Cartoon => "animation",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Scene> {
+        Scene::ALL.into_iter().find(|scene| scene.word() == word)
+    }
+
+    /// La consigne donnée au modèle, où `{qui}` attend la description de la personne.
+    pub fn template(self) -> String {
+        let scene = match self {
+            Scene::Figurine => return FIGURINE.to_string(),
+            Scene::Clay => {
+                "a stop-motion clay animation puppet of that same person: head and shoulders, hand-modelled \
+                 plasticine with visible fingerprints, simple rounded shapes, small bead eyes, soft studio light, \
+                 plain pastel background"
+            }
+            Scene::Bricks => {
+                "a blocky plastic toy minifigure of that same person, the kind sold with interlocking brick sets: \
+                 full body, standing, cylindrical head with a simple printed face, moulded plastic hair piece, \
+                 printed torso, glossy plastic, studio product photo on a pure white background"
+            }
+            Scene::Plush => {
+                "a handmade plush doll of that same person: full body, sitting, soft felt and fabric, visible \
+                 stitched seams, embroidered face, yarn hair, product photo on a pure white background"
+            }
+            Scene::Comic => {
+                "a comic book superhero version of that same person: bust, heroic pose, cape and costume, bold ink \
+                 outlines, flat colours with halftone dots, city skyline behind"
+            }
+            Scene::Caricature => {
+                "a street artist caricature of that same person: huge head on a tiny body, exaggerated facial \
+                 features, big smile, drawn with marker and watercolour on white paper"
+            }
+            Scene::Oil => {
+                "an 18th-century oil portrait painting of that same person: bust, period aristocratic costume, \
+                 dark background, warm golden light, visible brush strokes and fine cracks in the paint"
+            }
+            Scene::Cartoon => {
+                "a character from a modern 3D animated family film who is that same person: head and shoulders, \
+                 big expressive eyes, smooth stylised skin, soft cinematic light, colourful blurred background"
+            }
+        };
+        let keep = if self == Scene::Oil || self == Scene::Comic { KEEP.replace(" and the clothes", "") } else { KEEP.to_string() };
+        format!("Turn the person in this photo, a {WHO}, into {scene}. {keep}")
+    }
+}
+
 /// Descriptifs entre lesquels le lecteur d'images tranche : la phrase qu'on
 /// lui soumet, et les mots qui en découlent dans la consigne.
 type Choices = &'static [(&'static str, &'static str)];
@@ -195,6 +295,10 @@ mod tests {
         assert!(looks.described(Kind::Man, false).ends_with("wearing glasses, with a beard"));
         assert_eq!(instruction("a {qui}.", "woman"), "a woman.");
         assert_eq!(Kind::from_word(Kind::Man.word()), Some(Kind::Man));
+        for scene in Scene::ALL {
+            assert!(scene.template().contains(WHO), "{scene:?} décrit la personne");
+            assert_eq!(Scene::from_word(scene.word()), Some(scene));
+        }
     }
 
     #[test]

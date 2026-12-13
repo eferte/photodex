@@ -272,6 +272,7 @@ impl Gallery {
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.editor_scroll)
             .flex()
             .flex_col()
             .gap_2()

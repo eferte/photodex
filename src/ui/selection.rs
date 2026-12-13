@@ -7,8 +7,9 @@ use crate::domain::MediaId;
 use gpui::{Context, Modifiers, Window, div, prelude::*, px, rgb, rgba};
 
 impl Gallery {
-    /// Clic sur une vignette : Cmd coche ou décoche, Maj coche une plage,
-    /// le clic simple ouvre la photo.
+    /// Clic sur une vignette : Cmd coche ou décoche, Maj coche une plage. Le
+    /// clic simple ouvre la photo ; dès qu'une photo est cochée, il coche ou
+    /// décoche, pour en choisir plusieurs sans rien ouvrir.
     pub(super) fn click_cell(
         &mut self,
         index: usize,
@@ -21,13 +22,75 @@ impl Gallery {
         self.grid_cursor = index;
         if modifiers.shift {
             self.pick_range(anchor, index);
-        } else if modifiers.platform || modifiers.control {
+        } else if modifiers.platform || modifiers.control || !self.picked.is_empty() {
             self.toggle_pick(index);
         } else {
             return self.open_viewer(id, window, cx);
         }
         self.grid_focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Bandeau qui apparaît au survol d'une vignette : cocher, voir en
+    /// grand, favori, corbeille. Le clavier a ses propres touches (Espace,
+    /// Entrée, F, Suppr) : ces boutons ne sont pas des arrêts de tabulation.
+    pub(super) fn cell_band(&self, index: usize, id: MediaId, group: gpui::SharedString, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |name: &'static str, icon_name: &'static str, active: bool| {
+            div()
+                .id((name, id as usize))
+                .size(px(28.0))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .when(active, |button| button.bg(rgb(super::icons::ACTIVE)))
+                .hover(|style| style.bg(rgb(0x4a4a4a)))
+                .child(icon(icon_name))
+        };
+        div()
+            .absolute()
+            .bottom(px(8.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(group, |style| style.opacity(1.0))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .bg(gpui::rgba(0x000000d0))
+                    .child(button("cell-pick", "check", self.picked.contains(&id)).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.grid_cursor = index;
+                            this.toggle_pick(index);
+                            this.grid_focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(button("cell-open", "maximize", false).on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.grid_cursor = index;
+                        this.open_viewer(id, window, cx);
+                    })))
+                    .child(button("cell-favourite", "star", self.favourites.contains(&id)).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favourite(vec![id], cx);
+                        },
+                    )))
+                    .child(div().w(px(10.0)))
+                    .child(button("cell-trash", "trash-2", false).on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.ask_trash_of(vec![id], window, cx);
+                    }))),
+            )
     }
 
     /// Coche ou décoche la vignette `index`.

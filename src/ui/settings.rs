@@ -354,8 +354,6 @@ impl Gallery {
         let panel = div()
             .id("settings-panel")
             .w(px(820.0))
-            .max_h_full()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -420,7 +418,7 @@ impl Gallery {
                 .justify_center()
                 .p_6()
                 .bg(gpui::rgba(0x000000cc))
-                .child(panel),
+                .child(super::scroll::scrolled(panel, &self.dialog_scroll)),
         )
     }
 

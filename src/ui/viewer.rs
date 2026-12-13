@@ -389,7 +389,7 @@ impl Gallery {
     }
 
     /// Panneau d'informations : tout ce que le fichier et l'application savent de la photo.
-    fn render_info(&self) -> Option<impl IntoElement + use<>> {
+    fn render_info(&self) -> Option<gpui::Div> {
         let (_, details) = self.viewer.info.as_ref()?;
         let rows = details.iter().map(|(label, value)| {
             div()
@@ -398,20 +398,8 @@ impl Gallery {
                 .child(div().text_xs().text_color(rgb(0x909090)).child(label.clone()))
                 .child(div().child(value.clone()))
         });
-        Some(
-            div()
-                .id("info")
-                .w(px(PANEL))
-                .flex_shrink_0()
-                .h_full()
-                .overflow_y_scroll()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .bg(rgb(0x1a1a1a))
-                .children(rows),
-        )
+        let panel = div().id("info").w(px(PANEL)).h_full().p_3().flex().flex_col().gap_2().bg(rgb(0x1a1a1a)).children(rows);
+        Some(super::scroll::scrolled(panel, &self.info_scroll).flex_shrink_0().h_full())
     }
 
     /// Lance le diaporama à partir de la photo affichée : les photos de la
@@ -844,6 +832,48 @@ impl Gallery {
             }
             _ => None,
         };
+        // Sous la barre d'outils plutôt que dedans : elle n'a pas la place
+        // d'accueillir un champ sans pousser ses boutons hors de la fenêtre.
+        let naming = self.viewer.naming.is_some().then(|| {
+            div()
+                .id("naming-bar")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .gap_2()
+                .py_2()
+                .bg(gpui::rgba(0x000000c0))
+.child("Qui est-ce ?").child(
+                self.viewer
+                    .face_name
+                    .render("face-name", "Prénom", window)
+                    .on_key_down(cx.listener(Self::on_face_name_key)),
+            )
+            .children(named.map(|name| {
+                // Un vrai bouton : une ligne, à sa taille, avec bord et survol.
+                div()
+                    .id("not-them")
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0xc05050))
+                    .bg(rgb(0x7a2626))
+                    .hover(|style| style.bg(rgb(0xa03434)))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .child(format!("✕ Ce n'est pas {name}"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.detach_named_face(window, cx);
+                    }))
+            }))
+        });
         let header = div()
             .flex()
             .flex_shrink_0()
@@ -853,38 +883,9 @@ impl Gallery {
             .px_2()
             .child(icon_button("previous", "chevron-left", "Photo précédente (flèche gauche)").on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))))
             .child(icon_button("next", "chevron-right", "Photo suivante (flèche droite)").on_click(cx.listener(|this, _, _, cx| this.step(1, cx))))
-            .child(div().px_2().child(title))
+            .child(div().px_2().min_w_0().overflow_hidden().whitespace_nowrap().child(title))
             .child(div().text_color(rgb(0x909090)).child(counter))
-            .child(div().flex_1().flex().justify_center().gap_2().items_center().when(
-                self.viewer.naming.is_some(),
-                |slot| {
-                    slot.child("Qui est-ce ?").child(
-                        self.viewer
-                            .face_name
-                            .render("face-name", "Prénom", window)
-                            .on_key_down(cx.listener(Self::on_face_name_key)),
-                    )
-                    .children(named.map(|name| {
-                        // Un vrai bouton : une ligne, à sa taille, avec bord et survol.
-                        div()
-                            .id("not-them")
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(0xc05050))
-                            .bg(rgb(0x7a2626))
-                            .hover(|style| style.bg(rgb(0xa03434)))
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .child(format!("✕ Ce n'est pas {name}"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.detach_named_face(window, cx);
-                            }))
-                    }))
-                },
-            ))
+            .child(div().flex_1())
             .child(icon_button("zoom-out", "zoom-out", "Dézoomer (touche -)").on_click(cx.listener(|this, _, window, cx| {
                 this.zoom(0.8, (0.0, 0.0), window, cx);
             })))
@@ -942,6 +943,10 @@ impl Gallery {
                     cx.notify();
                 }),
             ))
+            .child(
+                icon_button("upscale", "image-upscale", "Agrandir la photo (augmenter sa définition)")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_chooser(super::parallax::UPSCALE, cx))),
+            )
             .child(
                 icon_button("info", "info", "Informations de la photo (I)")
                     .when(self.viewer.info.is_some(), active)
@@ -1033,6 +1038,7 @@ impl Gallery {
             .children(faces)
             .children(draft)
             .children(stroke)
+            .children(naming)
             .children(self.render_parallax_bar(cx))
             .children(self.render_cutout_bar())
             .children(self.render_avatar_bar(cx))
@@ -1057,7 +1063,7 @@ impl Gallery {
                         .flex_1()
                         .min_h_0()
                         .child(stage)
-                        .children(self.viewer.editing.then(|| self.render_editor(cx)))
+                        .children(self.viewer.editing.then(|| self.render_editor(cx)).map(|editor| super::scroll::barred(editor, &self.editor_scroll)))
                         .children(self.render_info()),
                 ),
         )

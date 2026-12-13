@@ -194,6 +194,7 @@ impl Gallery {
                 .flex_none()
                 .h_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.events_scroll)
                 .px_2()
                 .flex()
                 .flex_col()

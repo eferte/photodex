@@ -8,6 +8,7 @@ mod keyboard;
 mod parallax;
 mod people;
 mod scope;
+mod scroll;
 mod selection;
 mod settings;
 mod text_input;
@@ -103,6 +104,11 @@ pub struct Gallery {
     albums: Vec<crate::domain::Album>,
     /// Vrai quand le bandeau des albums est déplié.
     albums_open: bool,
+    /// Défilement des fenêtres par-dessus (réglages, choix d'un modèle) et du panneau d'informations.
+    dialog_scroll: gpui::ScrollHandle,
+    info_scroll: gpui::ScrollHandle,
+    editor_scroll: gpui::ScrollHandle,
+    events_scroll: gpui::ScrollHandle,
     /// Nom de l'album en cours de création.
     album_name: TextInput,
     naming_album: bool,
@@ -177,6 +183,10 @@ impl Gallery {
             favourites: HashSet::new(),
             albums: Vec::new(),
             albums_open: false,
+            dialog_scroll: gpui::ScrollHandle::new(),
+            info_scroll: gpui::ScrollHandle::new(),
+            editor_scroll: gpui::ScrollHandle::new(),
+            events_scroll: gpui::ScrollHandle::new(),
             album_name: TextInput::new(cx),
             naming_album: false,
             dates: Default::default(),
@@ -375,8 +385,10 @@ impl Gallery {
                         .bg(rgb(0x262626))
                         .border_2()
                         .border_color(if cursor == Some(index) { rgb(icons::FOCUS) } else { rgb(0x1a1a1a) });
+                    let group = gpui::SharedString::from(format!("cell-{id}"));
                     div()
                         .id(("cell", id as usize))
+                        .group(group.clone())
                         .size(cell)
                         .p(px(if mark.is_some() { 6. } else { 2. }))
                         .when(mark.is_some_and(|mark| mark.odd), |cell| cell.bg(rgb(0x2c3440)))
@@ -399,6 +411,7 @@ impl Gallery {
                         .children(mark.is_some_and(|mark| mark.best).then(Self::best_badge))
                         .children(self.favourites.contains(&id).then(Self::favourite_badge))
                         .children(self.month_starts.get(&index).cloned().map(Self::month_badge))
+                        .child(self.cell_band(index, id, group, cx))
                 }))
             })
             .collect()
@@ -499,7 +512,7 @@ impl Render for Gallery {
             .children(self.render_filter_hint())
             .children(self.render_albums(window, cx))
             .children(self.render_scope_hint(cx))
-            .child(div().flex().flex_1().min_h_0().children(self.render_events(window, cx)).child(
+            .child(div().flex().flex_1().min_h_0().children(self.render_events(window, cx).map(|events| scroll::barred(events, &self.events_scroll))).child(
                 div()
                     .id("grid-zone")
                     .track_focus(&self.grid_focus)

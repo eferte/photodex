@@ -53,6 +53,10 @@ impl Gallery {
     pub(super) fn trash_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
         if let Err(err) = self.catalog.trash_person(id, !self.trash_view) {
             eprintln!("corbeille : {err:#}");
+        } else if !self.trash_view {
+            self.notice = Some(
+                "Cette personne n'est plus proposée ; ses photos ne sont pas touchées. Pour la retrouver : « Corbeille » à droite des personnes, puis ↩ sur son portrait.".into(),
+            );
         }
         if self.selected == Some(id) {
             self.selected = None;
@@ -245,13 +249,19 @@ impl Gallery {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| this.trash_person(id, cx)),
+                        cx.listener(move |this, _, _, cx| {
+                            if this.trash_view || this.selected == Some(id) {
+                                this.trash_person(id, cx);
+                            }
+                        }),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.hover_portrait(cover, *hovered, cx);
                     }))
                     .child(portrait)
-                    .children(corner)
+                    // Hors corbeille, pas de bouton sur le portrait : on y écartait
+                    // des personnes par erreur. Le bouton est dans la barre du nom.
+                    .children(corner.filter(|_| self.trash_view || self.selected == Some(id)))
                     .child(
                         div()
                             .w_full()
@@ -271,7 +281,7 @@ impl Gallery {
         let hint = if self.trash_view {
             "Corbeille : ces personnes ne sont plus proposées. Survolez une vignette et cliquez ↩ pour la reproposer."
         } else {
-            "Personnes : clic ou Entrée pour voir ses photos et la nommer. La poubelle au survol (ou la touche Suppr) cesse de proposer la personne, sans toucher aux photos."
+            "Personnes : clic ou Entrée pour voir ses photos et la nommer. Une fois la personne choisie, la poubelle sur son portrait (ou la touche Suppr) cesse de la proposer, sans toucher aux photos."
         };
         let trash_label =
             if self.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.trashed) };
@@ -349,9 +359,14 @@ impl Gallery {
                 )
                 .child(
                     div()
+                        .flex_1()
                         .text_color(rgb(0x909090))
                         .child("Entrée pour valider. Un nom déjà utilisé fusionne les deux personnes."),
-                ),
+                )
+                .children(self.selected.map(|id| {
+                    super::editor::chip(("person-drop", 0), "Ne plus proposer cette personne", false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.trash_person(id, cx)))
+                })),
         )
     }
 

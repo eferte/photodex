@@ -321,14 +321,15 @@ pub trait Stylizer: Send + Sync {
 /// modèle génératif local.
 pub trait AvatarPainter: Send + Sync {
     /// `files` : fichiers du modèle. `seed` : deux valeurs donnent deux
-    /// propositions. `progress` reçoit l'avancement de 0 à 1.
+    /// propositions. `progress` reçoit l'avancement de 0 à 1 et rend faux
+    /// pour interrompre le dessin, devenu inutile.
     fn paint(
         &self,
         files: &[&str],
         portrait: &Picture,
         instruction: &str,
         seed: u64,
-        progress: &(dyn Fn(f32) + Sync),
+        progress: &(dyn Fn(f32) -> bool + Sync),
     ) -> Result<Picture>;
 }
 

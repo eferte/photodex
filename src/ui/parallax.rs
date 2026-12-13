@@ -77,7 +77,7 @@ impl Gallery {
     }
 
     /// L'utilisateur a choisi un modèle : on le retient, et on le télécharge s'il manque.
-    fn pick_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn pick_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let chosen = self.library.choose_model(id);
         if let Some(chooser) = &mut self.chooser {
             match chosen {
@@ -350,9 +350,11 @@ impl Gallery {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p_6()
                 .bg(rgba(0x000000b0))
-                .child(
+                .child(super::scroll::scrolled(
                     div()
+                        .id("chooser-card")
                         .w(px(680.0))
                         .flex()
                         .flex_col()
@@ -384,7 +386,8 @@ impl Gallery {
                                     },
                                 ))),
                         ),
-                ),
+                    &self.dialog_scroll,
+                )),
         )
     }
 }
