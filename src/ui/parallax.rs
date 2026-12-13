@@ -256,7 +256,7 @@ impl Gallery {
                 .py_2()
                 .bg(rgba(0x000000c0))
                 .child(div().flex_1().min_w_0().child(parallax.note.clone().unwrap_or(hint)))
-                .child(div().text_xs().text_color(rgb(0x909090)).child(model))
+                .child(div().text_xs().text_color(rgb(0xc0c0c0)).child(model))
                 .child(icon_button("parallax-model", "settings", "Changer de modèle de relief").on_click(
                     cx.listener(|this, _, _, cx| this.open_chooser(DEPTH, cx)),
                 ))

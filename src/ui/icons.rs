@@ -88,7 +88,7 @@ pub fn icon(name: &'static str) -> Svg {
 }
 
 /// Info-bulle : le nom d'un bouton sans texte.
-struct Tip(SharedString);
+pub(super) struct Tip(pub(super) SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {

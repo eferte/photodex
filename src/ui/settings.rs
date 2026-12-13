@@ -58,8 +58,15 @@ pub(super) fn action(id: impl Into<gpui::ElementId>, label: impl Into<gpui::Shar
 }
 
 /// Barre d'avancement, `progress` de 0 à 1.
-pub(super) fn progress_bar(progress: f32) -> gpui::Div {
-    div().w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(0x3a3a3a)).child(
+pub(super) fn progress_bar(progress: f32) -> gpui::Stateful<gpui::Div> {
+    let bar = div()
+        .id("progress")
+        .role(gpui::Role::ProgressIndicator)
+        .aria_label("Avancement")
+        .aria_numeric_value((progress.clamp(0.0, 1.0) * 100.0).round() as f64)
+        .aria_min_numeric_value(0.0)
+        .aria_max_numeric_value(100.0);
+    bar.w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(0x3a3a3a)).child(
         div().h_full().w(px(220.0 * progress.clamp(0.0, 1.0))).rounded_full().bg(rgb(0x4a8fe0)),
     )
 }

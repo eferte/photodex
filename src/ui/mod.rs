@@ -400,6 +400,18 @@ impl Gallery {
                         .when(mark.is_some_and(|mark| mark.odd), |cell| cell.bg(rgb(0x2c3440)))
                         .cursor_pointer()
                         .relative()
+                        .role(gpui::Role::Cell)
+                        .aria_label({
+                            let mut said = format!("Photo {} sur {}", index + 1, self.ids.len());
+                            if self.favourites.contains(&id) {
+                                said.push_str(", favorite");
+                            }
+                            if mark.is_some_and(|mark| mark.best) {
+                                said.push_str(", la plus nette de sa rafale");
+                            }
+                            said
+                        })
+                        .aria_selected(self.picked.contains(&id))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.click_cell(index, id, event.modifiers(), window, cx);
                         }))
@@ -536,6 +548,13 @@ impl Render for Gallery {
         if self.viewer.current().is_some() {
             return root
                 .children(self.render_viewer(window, cx))
+                .children(self.render_chooser(cx))
+                .children(self.render_confirm(cx))
+                .into_any_element();
+        }
+        if self.settings.is_some() {
+            return root
+                .children(self.render_settings(window, cx))
                 .children(self.render_chooser(cx))
                 .children(self.render_confirm(cx))
                 .into_any_element();

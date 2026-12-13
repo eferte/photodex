@@ -99,7 +99,7 @@ impl Gallery {
     pub(super) fn render_filter_hint(&self) -> Option<impl IntoElement + use<>> {
         let name = self.filtered_person()?.name.clone().unwrap_or_else(|| "cette personne".into());
         Some(div().px_2().pb_2().text_xs().text_color(rgb(0x909090)).child(format!(
-            "Clic droit sur une photo où {name} ne figure pas pour la retirer de ses photos."
+            "Clic droit (ou touche R) sur une photo où {name} ne figure pas pour la retirer de ses photos."
         )))
     }
 
@@ -264,6 +264,13 @@ impl Gallery {
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.hover_portrait(cover, *hovered, cx);
                     }))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(format!(
+                        "{}, {}",
+                        person.name.as_deref().unwrap_or("Personne sans nom"),
+                        super::words::count(person.face_count, "photo")
+                    ))
+                    .aria_selected(self.selected == Some(id))
                     .child(portrait)
                     // Hors corbeille, pas de bouton sur le portrait : on y écartait
                     // des personnes par erreur. Le bouton est dans la barre du nom.
@@ -278,14 +285,15 @@ impl Gallery {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x909090))
+                            // Plus clair sur le fond bleu de la personne choisie, pour rester lisible.
+                            .text_color(if self.selected == Some(id) { rgb(0xe0e0e0) } else { rgb(0x909090) })
                             .child(person.face_count.to_string()),
                     )
             })
             .collect();
 
         let hint = if self.trash_view {
-            "Corbeille : ces personnes ne sont plus proposées. Survolez une vignette et cliquez ↩ pour la reproposer."
+            "Corbeille : ces personnes ne sont plus proposées. Survolez une vignette et cliquez ↩ (ou touche Suppr) pour la reproposer."
         } else {
             "Personnes : clic ou Entrée pour voir ses photos et la nommer. Une fois la personne choisie, la poubelle sur son portrait (ou la touche Suppr) cesse de la proposer, sans toucher aux photos."
         };
@@ -294,6 +302,7 @@ impl Gallery {
         let trash = div()
             .id("trash-view")
             .px_2()
+            .py_1()
             .rounded_md()
             .cursor_pointer()
             .text_xs()
@@ -393,7 +402,11 @@ impl Gallery {
                     }
                     None => portrait.bg(rgb(0x2a2a2a)),
                 };
-                div()
+                let label = match &person.name {
+                    Some(name) => format!("Fusionner avec {name} ({})", super::words::count(person.face_count, "photo")),
+                    None => format!("Fusionner avec cette personne ({})", super::words::count(person.face_count, "photo")),
+                };
+                let lookalike = div()
                     .id(("lookalike", id as usize))
                     .flex()
                     .flex_shrink_0()
@@ -413,7 +426,8 @@ impl Gallery {
                             .text_xs()
                             .text_color(rgb(0x909090))
                             .child(format!("{} photos", person.face_count)),
-                    )
+                    );
+                super::icons::reachable(lookalike, label)
             })
             .collect();
         if chips.is_empty() {

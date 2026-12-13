@@ -25,6 +25,8 @@ const WHEEL_STEP: f32 = 0.18;
 const TRACKPAD_STEP: f32 = 0.006;
 const HEADER: f32 = 44.0;
 pub(super) const PANEL: f32 = 280.0;
+/// Déplacement d'une photo zoomée par appui sur Maj et une flèche, en points.
+const PAN_STEP: f32 = 80.0;
 const MAX_ZOOM: f32 = 12.0;
 /// Côté minimal, en pixels d'écran, d'un cadre de visage tracé à la main.
 const MIN_DRAWN: f32 = 8.0;
@@ -347,7 +349,12 @@ impl Gallery {
             None => (source, viewer.strokes.clone()),
         };
         let (id, count) = (viewer.current, viewer.strokes.len());
-        let (library, smart) = (self.library.clone(), viewer.smart_erase);
+        let smart = viewer.smart_erase;
+        // La gomme intelligente fait travailler un modèle : on le dit.
+        if smart && !strokes.is_empty() {
+            viewer.message = Some("Effacement…".into());
+        }
+        let library = self.library.clone();
         cx.spawn(async move |this, cx| {
             let erased =
                 cx.background_spawn(async move { library.erase(&base, &strokes, smart) }).await;
@@ -355,6 +362,9 @@ impl Gallery {
                 // Photo changée ou autre trait passé entre-temps : résultat périmé.
                 if this.viewer.current != id || this.viewer.strokes.len() != count {
                     return;
+                }
+                if this.viewer.message.as_deref() == Some("Effacement…") {
+                    this.viewer.message = None;
                 }
                 match erased {
                     Ok(erased) => this.viewer.erased = (count > 0).then(|| Arc::new(erased)),
@@ -533,6 +543,20 @@ impl Gallery {
             "delete" | "backspace" => self.ask_trash_of(self.viewer.current().into_iter().collect(), window, cx),
             "i" => self.toggle_info(cx),
             "f" => self.toggle_favourite(self.viewer.current().into_iter().collect(), cx),
+            // Photo zoomée : Maj et les flèches la déplacent.
+            key @ ("left" | "right" | "up" | "down") if modifiers.shift => {
+                let Some((_, image)) = self.displayed() else { return };
+                let stage = self.stage(window);
+                let (dx, dy) = match key {
+                    "left" => (PAN_STEP, 0.0),
+                    "right" => (-PAN_STEP, 0.0),
+                    "up" => (0.0, PAN_STEP),
+                    _ => (0.0, -PAN_STEP),
+                };
+                self.viewer.pan = (self.viewer.pan.0 + dx, self.viewer.pan.1 + dy);
+                self.viewer.clamp_pan(image, stage);
+                cx.notify();
+            }
             "left" => self.step(-1, window, cx),
             "right" => self.step(1, window, cx),
             // Espace active le bouton atteint au clavier ; sinon, photo suivante.
@@ -805,6 +829,14 @@ impl Gallery {
                     .border_2()
                     .rounded_md()
                     .border_color(if named { rgb(0x4ade80) } else { rgb(0xfacc15) })
+                    // Atteignable au clavier : Tab mène au cadre, Entrée ouvre le nom.
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)).border_4())
+                    .role(gpui::Role::Button)
+                    .aria_label(match &tag.name {
+                        Some(name) => format!("Visage de {name} : changer le nom"),
+                        None => "Visage inconnu : lui donner un nom".to_string(),
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_naming(face, window, cx);
@@ -891,8 +923,12 @@ impl Gallery {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .border_1()
+                    .border_2()
                     .border_color(rgb(0xc05050))
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Ce n'est pas {name}"))
                     .bg(rgb(0x7a2626))
                     .hover(|style| style.bg(rgb(0xa03434)))
                     .cursor_pointer()
@@ -919,7 +955,7 @@ impl Gallery {
                 this.zoom(0.8, (0.0, 0.0), window, cx);
             })))
             .child(format!("{} %", (self.viewer.zoom * 100.0).round()))
-            .child(icon_button("zoom-in", "zoom-in", "Zoomer (touche +)").on_click(cx.listener(|this, _, window, cx| {
+            .child(icon_button("zoom-in", "zoom-in", "Zoomer (touche +) ; Maj et les flèches déplacent la photo zoomée").on_click(cx.listener(|this, _, window, cx| {
                 this.zoom(1.25, (0.0, 0.0), window, cx);
             })))
             .child(icon_button("fit", "maximize", "Ajuster à la fenêtre (touche 0)").on_click(cx.listener(|this, _, _, cx| {

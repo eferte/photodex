@@ -345,6 +345,9 @@ fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui:
         .hover(|style| style.bg(rgb(0x4a4a4a)))
         .child(label.clone());
     super::icons::reachable(tag, label)
+        .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
+        // L'état actif se voit aussi au contour, pas seulement à la couleur du fond.
+        .when(active, |element| element.border_color(rgb(0x8ab4f8)))
 }
 
 /// Place de chaque photo dans les rafales `groups`, dont la première est la meilleure.

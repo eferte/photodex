@@ -57,7 +57,7 @@ impl Gallery {
             cx.notify();
         }));
         let keep = matches!(self.confirm, Some(Confirm::LeaveEdits(_))).then(|| {
-            action("question-keep", "Enregistrer une copie").on_click(cx.listener(|this, _, _, cx| {
+            action("question-keep", "Enregistrer une copie (S)").on_click(cx.listener(|this, _, _, cx| {
                 this.confirm = None;
                 this.save_copy(cx);
             }))
@@ -111,8 +111,17 @@ impl Gallery {
     /// Entrée, F, Suppr) : ces boutons ne sont pas des arrêts de tabulation.
     pub(super) fn cell_band(&self, index: usize, id: MediaId, group: gpui::SharedString, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = |name: &'static str, icon_name: &'static str, active: bool| {
+            let label = match name {
+                "cell-pick" => "Cocher ou décocher (Espace)",
+                "cell-open" => "Voir en grand (Entrée)",
+                "cell-favourite" => "Favori (F)",
+                _ => "Mettre à la corbeille (Suppr)",
+            };
             div()
                 .id((name, id as usize))
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .tooltip(move |_, cx| -> gpui::AnyView { cx.new(|_| super::icons::Tip(label.into())).into() })
                 .size(px(28.0))
                 .flex()
                 .flex_none()
@@ -218,6 +227,10 @@ impl Gallery {
         if self.confirm.is_some() {
             match key {
                 "enter" => self.answered(cx),
+                "s" if matches!(self.confirm, Some(Confirm::LeaveEdits(_))) => {
+                    self.confirm = None;
+                    self.save_copy(cx);
+                }
                 "escape" => {
                     self.confirm = None;
                     cx.notify();

@@ -38,6 +38,11 @@ impl Gallery {
         if event.keystroke.key != "tab" {
             return;
         }
+        // Une question est posée : Entrée ou Échap y répondent, Tab ne
+        // promène pas le focus derrière elle.
+        if self.confirm.is_some() || self.confirm_trash.is_some() {
+            return cx.stop_propagation();
+        }
         if event.keystroke.modifiers.shift {
             window.focus_prev(cx);
         } else {
@@ -62,6 +67,13 @@ impl Gallery {
         let cursor = self.grid_cursor;
         let modifiers = event.keystroke.modifiers;
         let target = match event.keystroke.key.as_str() {
+            // R : la personne dont on regarde les photos n'est pas sur celle-ci.
+            "r" if self.filtered_person().is_some() => {
+                if let Some(&id) = self.ids.get(cursor) {
+                    self.not_on_photo(id, cx);
+                }
+                return cx.stop_propagation();
+            }
             // Espace coche la photo ; Entrée l'ouvre.
             "space" => {
                 self.toggle_pick(cursor);

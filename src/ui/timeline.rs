@@ -172,7 +172,7 @@ impl Gallery {
                     .when(shown == Some(key), |row| row.bg(rgb(ACTIVE)))
                     .hover(|style| style.bg(rgb(0x3a3a3a)))
                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                    .child(div().text_color(rgb(0x909090)).child(event.ids.len().to_string()))
+                    .child(div().text_color(rgb(0xb8b8b8)).child(event.ids.len().to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_scope(Scope::Event(key), cx);
                         let name = this.event_names.get(&key).cloned().unwrap_or_default();
@@ -195,6 +195,7 @@ impl Gallery {
                 .h_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.events_scroll)
+                .on_key_down(super::scroll::keys(&self.events_scroll))
                 .px_2()
                 .flex()
                 .flex_col()

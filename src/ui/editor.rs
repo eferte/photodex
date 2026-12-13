@@ -49,6 +49,9 @@ pub(super) fn chip(id: (&'static str, usize), label: &'static str, active: bool)
         .hover(|style| style.bg(rgb(0x4a4a4a)))
         .child(label);
     super::icons::reachable(chip, label)
+        .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
+        // L'état actif se voit aussi au contour, pas seulement à la couleur du fond.
+        .when(active, |element| element.border_color(rgb(0x8ab4f8)))
 }
 
 impl Gallery {
@@ -198,6 +201,9 @@ impl Gallery {
             .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
             .role(gpui::Role::Slider)
             .aria_label(label)
+            .aria_numeric_value(self.slider_value(slider) as f64)
+            .aria_min_numeric_value(slider.range().0 as f64)
+            .aria_max_numeric_value(slider.range().1 as f64)
             // Au clavier : flèches d'un cran, de dix avec Maj ; Début remet au neutre.
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                 let step = if event.keystroke.modifiers.shift { 10 } else { 1 };
@@ -278,6 +284,7 @@ impl Gallery {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.editor_scroll)
+            .on_key_down(super::scroll::keys(&self.editor_scroll))
             .flex()
             .flex_col()
             .gap_2()
