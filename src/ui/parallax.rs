@@ -82,7 +82,7 @@ impl Gallery {
         if let Some(chooser) = &mut self.chooser {
             match chosen {
                 Ok(()) => chooser.awaited = Some(id),
-                Err(err) => chooser.note = Some(format!("{err:#}")),
+                Err(err) => chooser.note = Some(super::words::said(&err)),
             }
         }
         self.packs = self.library.model_packs();
@@ -151,7 +151,7 @@ impl Gallery {
                         parallax.note = None;
                         this.render_parallax(cx);
                     }
-                    Err(err) => parallax.note = Some(format!("{err:#}")),
+                    Err(err) => parallax.note = Some(super::words::said(&err)),
                 }
                 cx.notify();
             })
@@ -224,7 +224,7 @@ impl Gallery {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         format!("Page enregistrée à côté de la photo : {name}")
                     }
-                    Err(err) => format!("{err:#}"),
+                    Err(err) => super::words::said(&err),
                 };
                 if let Some(parallax) = &mut this.viewer.parallax {
                     parallax.note = Some(note);
@@ -356,6 +356,7 @@ impl Gallery {
                     div()
                         .id("chooser-card")
                         .w(px(680.0))
+                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap_3()

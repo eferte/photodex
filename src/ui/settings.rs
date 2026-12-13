@@ -24,7 +24,7 @@ pub struct Settings {
 /// Analyseurs que l'utilisateur peut faire repasser sur toute la bibliothèque.
 const RECOMPUTABLE: [(&str, &str); 3] = [
     ("thumbnail", "Vignettes"),
-    ("siglip2", "Empreintes de recherche"),
+    ("siglip2", "Recherche par description"),
     ("faces", "Visages"),
 ];
 
@@ -95,7 +95,7 @@ impl Gallery {
             settings.roots = self.catalog.roots().unwrap_or_default();
             settings.locations = self.library.locations();
             settings.confirm = None;
-            settings.note = Some(note.unwrap_or_else(|err| format!("Échec : {err:#}")));
+            settings.note = Some(note.unwrap_or_else(|err| super::words::said(&err)));
         }
         self.reload(cx);
     }
@@ -320,7 +320,7 @@ impl Gallery {
             .map(|root| {
                 let path = root.clone();
                 div().flex().items_center().gap_3().child(div().flex_1().child(root.display().to_string())).child(
-                    self.guarded(format!("root:{}", root.display()), "Retirer de l'index")
+                    self.guarded(format!("root:{}", root.display()), "Oublier ce dossier (les fichiers restent)")
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_root(path.clone(), cx))),
                 )
             })
@@ -354,6 +354,7 @@ impl Gallery {
         let panel = div()
             .id("settings-panel")
             .w(px(820.0))
+            .max_w_full()
             .flex()
             .flex_col()
             .gap_2()
@@ -371,7 +372,11 @@ impl Gallery {
                         |this, _, _, cx| this.toggle_settings(cx),
                     ))),
             )
-            .child(section("DOSSIERS INDEXÉS"))
+            .children(note.map(|note| {
+                // Sous le titre, là où l'on regarde : en bas du panneau, la réponse passait inaperçue.
+                div().px_2().py_1().rounded_md().bg(rgb(0x2a2a2a)).child(note)
+            }))
+            .child(section("DOSSIERS DE PHOTOS"))
             .children(roots)
             .child(div().flex().child(action("settings-add", "Ajouter un dossier").on_click(
                 cx.listener(|this, _, _, cx| this.add_folder(cx)),
@@ -386,7 +391,7 @@ impl Gallery {
             .child(div().flex().gap_2().children(recompute))
             .child(section("MODÈLES D'IA"))
             .child(hint(
-                "Seuls les modèles de cette liste peuvent être téléchargés, à la version indiquée : un fichier dont l'empreinte ne correspond pas est refusé. Ils servent ensuite hors ligne.",
+                "Seuls les modèles de cette liste peuvent être téléchargés, à la version indiquée : un fichier qui n'est pas exactement celui attendu est refusé. Ils servent ensuite hors ligne.",
             ))
             .child(div().text_xs().text_color(rgb(0x909090)).child(machine))
             .children(packs)
@@ -405,7 +410,7 @@ impl Gallery {
                         .on_click(cx.listener(|this, _, _, cx| this.save_instruction(String::new(), cx))),
                 ),
             )
-            .children(note.map(|note| div().pt_3().text_color(rgb(0x9ad0a0)).child(note)));
+;
 
         Some(
             div()

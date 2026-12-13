@@ -132,7 +132,7 @@ impl Gallery {
         match self.event_name.on_key(event, cx) {
             KeyOutcome::Submitted => {
                 if let Err(err) = self.catalog.set_setting(&name_setting(key), self.event_name.text.trim()) {
-                    self.notice = Some(format!("{err:#}"));
+                    self.notice = Some(super::words::said(&err));
                 }
                 self.reload(cx);
                 self.grid_focus.focus(window, cx);
@@ -201,7 +201,7 @@ impl Gallery {
                 .gap_1()
                 .child(div().text_xs().text_color(rgb(0x909090)).child(match rows.len() {
                     0 => "Aucun événement : il faut au moins cinq photos prises dans la foulée.".to_string(),
-                    n => format!("{n} événements"),
+                    n => super::words::count(n, "événement"),
                 }))
                 .children(rename)
                 .children(rows),

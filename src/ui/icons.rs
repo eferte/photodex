@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 /// Les icônes, incluses dans l'exécutable.
 const ICONS: &[(&str, &[u8])] = &[
+    ("award", include_bytes!("../../assets/icons/award.svg")),
     ("info", include_bytes!("../../assets/icons/info.svg")),
     ("pause", include_bytes!("../../assets/icons/pause.svg")),
     ("play", include_bytes!("../../assets/icons/play.svg")),

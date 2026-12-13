@@ -15,6 +15,7 @@ mod text_input;
 mod thumbs;
 mod timeline;
 mod viewer;
+mod words;
 
 use crate::app::{Library, Progress};
 use crate::domain::ports::{Catalog, ModelPack};
@@ -292,6 +293,8 @@ impl Gallery {
         self.searching = !query.is_empty();
         self.scope = scope::Scope::All;
         self.marks.clear();
+        // Des coches sur des photos qu'on ne voit plus seraient un piège.
+        self.picked.clear();
         if query.is_empty() {
             self.results = None;
             self.reload(cx);
@@ -420,14 +423,46 @@ impl Gallery {
             .collect()
     }
 
+    /// Ce qu'on lit à la place de la grille quand elle est vide : l'accueil
+    /// au premier lancement, ou l'absence de résultat d'une recherche.
+    fn render_empty(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.ids.is_empty() || self.searching {
+            return None;
+        }
+        let centred = || div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap_3().p_6();
+        let query = self.search.text.trim();
+        if self.results.is_some() && self.scope == scope::Scope::All && !query.is_empty() {
+            return Some(
+                centred()
+                    .child(div().text_lg().child(format!("Aucune photo ne correspond à « {query} ».")))
+                    .child(div().text_color(rgb(0x909090)).child("Essayez d'autres mots, ou Échap dans le champ pour revoir toutes les photos.")),
+            );
+        }
+        if self.results.is_some() || self.scope != scope::Scope::All || self.selected.is_some() || self.progress.active > 0 {
+            return None;
+        }
+        Some(
+            centred()
+                .child(div().text_xl().child("Bienvenue dans Photodex"))
+                .child(div().max_w(px(520.0)).text_center().text_color(rgb(0xc0c0c0)).child(
+                    "Indiquez le dossier où sont vos photos. Elles restent à leur place et rien n'est envoyé ailleurs : \
+                     Photodex les lit, les classe et les rend faciles à retrouver.",
+                ))
+                .child(
+                    settings::action("welcome-add", "Ajouter un dossier de photos")
+                        .bg(rgb(0x2f4f7f))
+                        .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
+                ),
+        )
+    }
+
     fn status(&self) -> String {
         let Progress { todo, done, active } = self.progress;
         let count = match (&self.results, self.ids.len()) {
-            (Some(_), n) if self.scope == scope::Scope::All => format!("{n} résultats"),
-            (Some(_), n) => format!("{n} photos"),
-            (None, n) => format!("{n} médias"),
+            (Some(_), n) if self.scope == scope::Scope::All => words::count(n, "résultat"),
+            (_, n) => words::count(n, "photo"),
         };
-        if active > 0 { format!("{count} — indexation {done}/{todo}") } else { count }
+        if active > 0 { format!("{count} — analyse {done}/{todo}") } else { count }
     }
 
     fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -452,7 +487,7 @@ impl Gallery {
                     .render("search", "Rechercher : montagne, Paulette à la mer…", window)
                     .on_key_down(cx.listener(Self::on_search_key)),
             )
-            .child(div().flex_1().px_2().text_color(rgb(0x909090)).child(self.status()))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().px_2().text_color(rgb(0x909090)).child(self.status()))
             .children(self.render_picks(cx))
             .child(self.render_scopes(cx))
             .child(icons::separator())
@@ -530,6 +565,7 @@ impl Render for Gallery {
                             .track_scroll(&self.grid_scroll)
                             .size_full(),
                     )
+                    .children(self.render_empty(cx))
                     .children(self.render_searching()),
             ).children(self.render_timeline(cx)))
             .children(self.render_enlarged(window))

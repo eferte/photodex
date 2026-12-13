@@ -187,7 +187,7 @@ impl Gallery {
                         }
                     }
                     (Ok((_, shown, _)), None) => cx.drop_image(shown, None),
-                    (Err(err), Some(avatar)) => avatar.note = Some(format!("{err:#}")),
+                    (Err(err), Some(avatar)) => avatar.note = Some(super::words::said(&err)),
                     (Err(_), None) => {}
                 }
                 cx.notify();
@@ -260,7 +260,7 @@ impl Gallery {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         format!("Avatar enregistré à côté de la photo : {name}")
                     }
-                    Err(err) => format!("{err:#}"),
+                    Err(err) => super::words::said(&err),
                 };
                 if let Some(avatar) = &mut this.viewer.avatar {
                     avatar.note = Some(note);
@@ -351,7 +351,7 @@ impl Gallery {
                 .py_2()
                 .bg(rgba(0x000000c0))
                 .children(looks)
-                .child(div().flex().items_center().gap_2()
+                .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(div().flex_1().min_w_0().child(avatar.note.clone().unwrap_or(hint)))
                 .children(kinds)
                 .when(ready && avatar.faces.len() > 1, |bar| {

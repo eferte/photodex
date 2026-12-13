@@ -120,6 +120,46 @@ pub fn read_details(path: &Path) -> Vec<(String, String)> {
         details.push((rank, tag, value));
     }
     details.sort_by_key(|(rank, ..)| *rank);
-    let label = |rank: usize, tag: String| LABELS.get(rank).map_or(tag, |(_, label)| label.to_string());
-    details.into_iter().map(|(rank, tag, value)| (label(rank, tag), value)).collect()
+    let mut shown = Vec::new();
+    for (rank, tag, value) in details {
+        match LABELS.get(rank) {
+            Some((_, label)) => shown.extend(french(&tag, &value).map(|value| (label.to_string(), value))),
+            None => {
+                // Les informations rares gardent leur nom technique, sous un titre à part.
+                if !shown.iter().any(|(label, _): &(String, String)| label == OTHERS) {
+                    shown.push((OTHERS.to_string(), String::new()));
+                }
+                shown.push((tag, value));
+            }
+        }
+    }
+    shown
+}
+
+/// Titre des informations sans nom français ; sa valeur est vide.
+pub const OTHERS: &str = "Autres informations techniques";
+
+/// La valeur d'une information courante, en français ; `None` si elle ne dit rien.
+fn french(tag: &str, value: &str) -> Option<String> {
+    let has = |word: &str| value.contains(word);
+    let said = match tag {
+        "Flash" if has("not fired") => "non déclenché",
+        "Flash" => "déclenché",
+        "WhiteBalance" if has("auto") => "automatique",
+        "WhiteBalance" => "manuelle",
+        "Orientation" if has("row 0 at top and column 0 at left") => "normale",
+        "Orientation" => "pivotée par l'appareil",
+        "ExposureProgram" if has("not defined") => return None,
+        "ExposureProgram" if has("aperture") => "priorité à l'ouverture",
+        "ExposureProgram" if has("shutter") => "priorité à la vitesse",
+        "ExposureProgram" if has("manual") => "manuel",
+        "ExposureProgram" if has("normal") => "programme automatique",
+        "MeteringMode" if has("pattern") => "matricielle",
+        "MeteringMode" if has("center") => "pondérée centrale",
+        "MeteringMode" if has("spot") => "spot",
+        "MeteringMode" if has("average") => "moyenne",
+        "MeteringMode" if has("unknown") => return None,
+        _ => return Some(value.replace(" pixels", " points")),
+    };
+    Some(said.to_string())
 }

@@ -284,7 +284,7 @@ impl Gallery {
                     }
                     Ok(mask) => this.set_mask(Some(Arc::new(mask)), cx),
                     Err(err) => {
-                        cutout.note = Some(format!("{err:#}"));
+                        cutout.note = Some(super::words::said(&err));
                         cx.notify();
                     }
                 }
@@ -312,7 +312,7 @@ impl Gallery {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         format!("Image détourée enregistrée à côté de la photo : {name}")
                     }
-                    Err(err) => format!("{err:#}"),
+                    Err(err) => super::words::said(&err),
                 };
                 if let Some(cutout) = &mut this.viewer.cutout {
                     cutout.busy = false;

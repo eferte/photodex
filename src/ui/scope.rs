@@ -74,7 +74,7 @@ impl Gallery {
                         }
                         this.results = Some(groups.concat());
                     }
-                    Err(err) => this.notice = Some(format!("{err:#}")),
+                    Err(err) => this.notice = Some(super::words::said(&err)),
                 }
                 this.reload(cx);
             })
@@ -105,7 +105,7 @@ impl Gallery {
     pub(super) fn toggle_favourite(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
         let all = !ids.is_empty() && ids.iter().all(|id| self.favourites.contains(id));
         if let Err(err) = self.catalog.set_favourite(&ids, !all) {
-            self.notice = Some(format!("{err:#}"));
+            self.notice = Some(super::words::said(&err));
         }
         self.reload(cx);
     }
@@ -122,8 +122,8 @@ impl Gallery {
         let ids: Vec<MediaId> = self.picked.iter().copied().collect();
         let name = self.albums.iter().find(|known| known.id == album).map(|album| album.name.clone()).unwrap_or_default();
         self.notice = Some(match self.catalog.set_in_album(album, &ids, true) {
-            Ok(()) => format!("{} photo(s) rangée(s) dans l'album « {name} ».", ids.len()),
-            Err(err) => format!("{err:#}"),
+            Ok(()) => format!("{} dans l'album « {name} ».", super::words::count(ids.len(), "photo rangée")),
+            Err(err) => super::words::said(&err),
         });
         self.clear_picks(cx);
         self.reload(cx);
@@ -142,7 +142,7 @@ impl Gallery {
                         self.set_scope(Scope::Album(album), cx);
                         self.grid_focus.focus(window, cx);
                     }
-                    Err(err) => self.notice = Some(format!("{err:#}")),
+                    Err(err) => self.notice = Some(super::words::said(&err)),
                 }
             }
             KeyOutcome::Cancelled => {
@@ -160,7 +160,7 @@ impl Gallery {
     fn leave_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
         let ids: Vec<MediaId> = self.picked.iter().copied().collect();
         if let Err(err) = self.catalog.set_in_album(album, &ids, false) {
-            self.notice = Some(format!("{err:#}"));
+            self.notice = Some(super::words::said(&err));
         }
         self.clear_picks(cx);
         self.reload(cx);
@@ -169,7 +169,7 @@ impl Gallery {
     pub(super) fn delete_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
         self.notice = Some(match self.catalog.delete_album(album) {
             Ok(()) => "Album supprimé ; ses photos restent dans la bibliothèque.".to_string(),
-            Err(err) => format!("{err:#}"),
+            Err(err) => super::words::said(&err),
         });
         self.set_scope(Scope::All, cx);
     }
@@ -282,14 +282,16 @@ impl Gallery {
             Scope::Bursts => {
                 let groups = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| mark.best)).count();
                 format!(
-                    "{groups} rafales, {} photos en trop. L'étoile marque la plus nette de chaque rafale.",
-                    self.ids.len().saturating_sub(groups)
+                    "{}, {}. La médaille marque la plus nette de chaque rafale.",
+                    super::words::count(groups, "rafale"),
+                    format!("{} en trop", super::words::count(self.ids.len().saturating_sub(groups), "photo"))
                 )
             }
             Scope::Failed if self.ids.is_empty() => "Aucune photo ratée.".to_string(),
             Scope::Failed => format!(
-                "{} photos peut-être ratées, les pires d'abord. Cochez celles à jeter (Espace, ou Cmd+clic), puis Suppr.",
-                self.ids.len()
+                "{} peut-être, les pires d'abord. Cochez celles à jeter (Espace, ou {}+clic), puis Suppr.",
+                super::words::count(self.ids.len(), "photo ratée"),
+                super::words::PICK_KEY
             ),
         };
         let spares = (self.scope == Scope::Bursts && !self.ids.is_empty()).then(|| {
@@ -327,7 +329,7 @@ impl Gallery {
             .flex()
             .items_center()
             .justify_center()
-            .child(icon("star").text_color(rgb(0x101010)))
+            .child(icon("award").text_color(rgb(0x101010)))
     }
 }
 

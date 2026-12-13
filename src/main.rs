@@ -195,6 +195,8 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // En dessous, les barres d'outils ne tiennent plus.
+                window_min_size: Some(size(px(1000.), px(650.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Photodex".into()),
                     ..Default::default()

@@ -262,7 +262,7 @@ impl Gallery {
                 this.pick_anchor = None;
                 this.notice = match failure {
                     Some(err) => Some(format!("{} à la corbeille. Échec pour le reste : {err:#}", photos(gone.len()))),
-                    None => Some(format!("{} à la corbeille du Mac, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
+                    None => Some(format!("{} à la corbeille, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
                 };
                 this.reload(cx);
                 cx.notify();
@@ -300,7 +300,7 @@ impl Gallery {
                 .px_2()
                 .rounded_md()
                 .bg(rgb(0x262626))
-                .child(format!("{} cochée{}", self.picked.len(), if self.picked.len() > 1 { "s" } else { "" }))
+                .child(format!("{} cochée{} · un clic coche les autres", self.picked.len(), if self.picked.len() > 1 { "s" } else { "" }))
                 .child(
                     icon_button("trash-picked", "trash-2", "Mettre les photos cochées à la corbeille (Suppr)")
                         .on_click(cx.listener(|this, _, window, cx| this.ask_trash(window, cx))),
@@ -336,8 +336,7 @@ impl Gallery {
 
     /// Signale à l'écran qu'une action a échoué ; le détail va aussi au journal.
     pub(super) fn report(&mut self, what: &str, err: &anyhow::Error) {
-        eprintln!("{what} : {err:#}");
-        let text = format!("{what} a échoué : {err:#}");
+        let text = format!("{what} a échoué. {}", super::words::said(err));
         if self.viewer.current().is_some() {
             self.viewer.message = Some(text.clone());
         }
@@ -400,7 +399,7 @@ impl Gallery {
             .border_color(rgb(0x4a4a4a))
             .child(div().text_base().child(format!("Mettre {} à la corbeille ?", photos(count))))
             .child(div().text_color(rgb(0x909090)).child(
-                "Les fichiers quittent leur dossier pour la corbeille du Mac. Ils restent récupérables \
+                "Les fichiers quittent leur dossier pour la corbeille de l'ordinateur. Ils restent récupérables \
                  tant que la corbeille n'est pas vidée.",
             ))
             .child(

@@ -248,7 +248,7 @@ impl Gallery {
                         this.viewer.source = Some(Arc::new(picture));
                         this.rerender(cx);
                     }
-                    Err(err) => this.viewer.message = Some(format!("{err:#}")),
+                    Err(err) => this.viewer.message = Some(super::words::said(&err)),
                 }
                 cx.notify();
             })
@@ -319,7 +319,7 @@ impl Gallery {
     }
 
     /// Annule la dernière retouche, ou la rétablit si `redo`.
-    fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
+    pub(super) fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
         let viewer = &mut self.viewer;
         let (from, to) =
             if redo { (&mut viewer.redone, &mut viewer.undone) } else { (&mut viewer.undone, &mut viewer.redone) };
@@ -358,7 +358,7 @@ impl Gallery {
                 }
                 match erased {
                     Ok(erased) => this.viewer.erased = (count > 0).then(|| Arc::new(erased)),
-                    Err(err) => this.viewer.message = Some(format!("{err:#}")),
+                    Err(err) => this.viewer.message = Some(super::words::said(&err)),
                 }
                 this.rerender(cx);
             })
@@ -389,7 +389,7 @@ impl Gallery {
             && (*shown != id || details.is_empty())
         {
             *shown = id;
-            *details = self.library.details(id).unwrap_or_else(|err| vec![("Erreur".to_string(), format!("{err:#}"))]);
+            *details = self.library.details(id).unwrap_or_else(|err| vec![("Erreur".to_string(), super::words::said(&err))]);
         }
     }
 
@@ -397,6 +397,9 @@ impl Gallery {
     fn render_info(&self) -> Option<gpui::Div> {
         let (_, details) = self.viewer.info.as_ref()?;
         let rows = details.iter().map(|(label, value)| {
+            if value.is_empty() {
+                return div().pt_3().text_xs().text_color(rgb(0x909090)).child(label.to_uppercase());
+            }
             div()
                 .flex()
                 .flex_col()
@@ -527,6 +530,7 @@ impl Gallery {
             "space" if self.viewer.slideshow.is_some() && self.viewer.focus.is_focused(window) => self.toggle_slideshow(cx),
             "space" if self.viewer.slideshow.is_some() => {}
             "escape" => self.leave_to(None, window, cx),
+            "delete" | "backspace" => self.ask_trash_of(self.viewer.current().into_iter().collect(), window, cx),
             "i" => self.toggle_info(cx),
             "f" => self.toggle_favourite(self.viewer.current().into_iter().collect(), cx),
             "left" => self.step(-1, window, cx),

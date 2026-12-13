@@ -2,6 +2,7 @@
 //! l'original : elles s'appliquent à l'aperçu, puis à une copie enregistrée.
 
 use super::Gallery;
+use super::icons::icon_button;
 use super::viewer::PANEL;
 use crate::domain::edit::{Adjustments, Filter};
 use gpui::{
@@ -80,10 +81,10 @@ impl Gallery {
                 }
                 this.viewer.message = Some(match saved {
                     Ok(path) => format!(
-                        "Copie enregistrée : {}",
+                        "Copie enregistrée à côté de l'original : {}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     ),
-                    Err(err) => format!("Échec : {err:#}"),
+                    Err(err) => super::words::said(&err),
                 });
                 cx.notify();
             })
@@ -112,7 +113,7 @@ impl Gallery {
                             path.file_name().unwrap_or_default().to_string_lossy()
                         )
                     }
-                    Err(err) => format!("Échec : {err:#}"),
+                    Err(err) => super::words::said(&err),
                 });
                 cx.notify();
             })
@@ -290,6 +291,19 @@ impl Gallery {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.viewer.slider = None))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        icon_button("edit-undo", "undo-2", "Annuler la dernière retouche (Cmd+Z ou Ctrl+Z)")
+                            .on_click(cx.listener(|this, _, _, cx| this.undo(false, cx))),
+                    )
+                    .child(
+                        icon_button("edit-redo", "redo-2", "Rétablir (Cmd+Maj+Z ou Ctrl+Y)")
+                            .on_click(cx.listener(|this, _, _, cx| this.undo(true, cx))),
+                    ),
+            )
             .child(section("GÉOMÉTRIE"))
             .child(
                 div()
@@ -345,6 +359,7 @@ impl Gallery {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(chip(("erase", 0), "Gomme", self.viewer.erasing).on_click(cx.listener(
                         |this, _, _, cx| {
@@ -385,6 +400,7 @@ impl Gallery {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(chip(("reset", 0), "Réinitialiser", false).on_click(cx.listener(
                         |this, _, _, cx| {
