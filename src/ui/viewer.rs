@@ -317,25 +317,20 @@ impl Gallery {
         cx.notify();
         let Some(id) = id else { return };
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let loaded = cx.background_spawn(async move { library.picture(id, MAX_SIDE) }).await;
-            this.update(cx, |this, cx| {
-                // L'utilisateur est peut-être déjà passé à une autre photo.
-                if this.viewer.current != Some(id) {
-                    return;
+        Self::background(cx, move || library.picture(id, MAX_SIDE), move |this, loaded, cx| {
+            // L'utilisateur est peut-être déjà passé à une autre photo.
+            if this.viewer.current != Some(id) {
+                return;
+            }
+            match loaded {
+                Ok(picture) => {
+                    this.viewer.source = Some(Arc::new(picture));
+                    this.rerender(cx);
                 }
-                match loaded {
-                    Ok(picture) => {
-                        this.viewer.source = Some(Arc::new(picture));
-                        this.rerender(cx);
-                    }
-                    Err(err) => this.viewer.message = Some(super::words::said(&err)),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => this.viewer.message = Some(super::words::said(&err)),
+            }
+            cx.notify();
+        });
     }
 
     /// Recalcule en arrière-plan l'image affichée à partir de la source et des retouches.
@@ -346,22 +341,15 @@ impl Gallery {
         let adjustments = self.viewer.adjustments;
         self.viewer.render_id += 1;
         let render_id = self.viewer.render_id;
-        cx.spawn(async move |this, cx| {
-            let rendered = cx
-                .background_spawn(async move { to_render_image(edit::apply(&source, &adjustments)) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.viewer.render_id != render_id {
-                    return;
-                }
-                if let Some(previous) = this.viewer.picture.replace(rendered) {
-                    cx.drop_image(previous, None);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || to_render_image(edit::apply(&source, &adjustments)), move |this, rendered, cx| {
+            if this.viewer.render_id != render_id {
+                return;
+            }
+            if let Some(previous) = this.viewer.picture.replace(rendered) {
+                cx.drop_image(previous, None);
+            }
+            cx.notify();
+        });
     }
 
     /// Calcul en cours dans la visionneuse : son libellé et, s'il est connu,
@@ -434,26 +422,20 @@ impl Gallery {
             viewer.message = Some("Effacement…".into());
         }
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let erased =
-                cx.background_spawn(async move { library.erase(&base, &strokes, smart) }).await;
-            this.update(cx, |this, cx| {
-                // Photo changée ou autre trait passé entre-temps : résultat périmé.
-                if this.viewer.current != id || this.viewer.strokes.len() != count {
-                    return;
-                }
-                if this.viewer.message.as_deref() == Some("Effacement…") {
-                    this.viewer.message = None;
-                }
-                match erased {
-                    Ok(erased) => this.viewer.erased = (count > 0).then(|| Arc::new(erased)),
-                    Err(err) => this.viewer.message = Some(super::words::said(&err)),
-                }
-                this.rerender(cx);
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.erase(&base, &strokes, smart), move |this, erased, cx| {
+            // Photo changée ou autre trait passé entre-temps : résultat périmé.
+            if this.viewer.current != id || this.viewer.strokes.len() != count {
+                return;
+            }
+            if this.viewer.message.as_deref() == Some("Effacement…") {
+                this.viewer.message = None;
+            }
+            match erased {
+                Ok(erased) => this.viewer.erased = (count > 0).then(|| Arc::new(erased)),
+                Err(err) => this.viewer.message = Some(super::words::said(&err)),
+            }
+            this.rerender(cx);
+        });
     }
 
     /// Ouvre ou ferme le panneau d'informations de la photo.
@@ -823,19 +805,13 @@ impl Gallery {
             return;
         }
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let tagged =
-                cx.background_spawn(async move { library.tag_face(id, bounds, &name) }).await;
-            this.update(cx, |this, cx| {
-                if let Err(err) = tagged {
-                    this.report("L'enregistrement du visage", &err);
-                }
-                this.faces_changed(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.tag_face(id, bounds, &name), move |this, tagged, cx| {
+            if let Err(err) = tagged {
+                this.report("L'enregistrement du visage", &err);
+            }
+            this.faces_changed(cx);
+            cx.notify();
+        });
     }
 
     /// Trait de gomme en cours, montré en surimpression.

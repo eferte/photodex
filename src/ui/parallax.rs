@@ -78,31 +78,24 @@ impl Gallery {
         });
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let computed = cx
-                .background_spawn(async move {
-                    let picture = edit::apply(&source, &adjustments);
-                    library.depth(&picture).map(|depth| (Arc::new(picture), Arc::new(depth)))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.viewer.current() != Some(id) || this.viewer.render_id != render_id {
-                    return;
+        Self::background(cx, move || {
+                let picture = edit::apply(&source, &adjustments);
+                library.depth(&picture).map(|depth| (Arc::new(picture), Arc::new(depth)))
+        }, move |this, computed, cx| {
+            if this.viewer.current() != Some(id) || this.viewer.render_id != render_id {
+                return;
+            }
+            let Some(parallax) = this.viewer.parallax_mut() else { return };
+            match computed {
+                Ok(scene) => {
+                    parallax.scene = Some(scene);
+                    parallax.note = None;
+                    this.render_parallax(cx);
                 }
-                let Some(parallax) = this.viewer.parallax_mut() else { return };
-                match computed {
-                    Ok(scene) => {
-                        parallax.scene = Some(scene);
-                        parallax.note = None;
-                        this.render_parallax(cx);
-                    }
-                    Err(err) => parallax.note = Some(super::words::said(&err)),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => parallax.note = Some(super::words::said(&err)),
+            }
+            cx.notify();
+        });
     }
 
     /// La souris est au point `(x, y)` de la photo (en fractions) : le point de vue suit.
@@ -123,31 +116,24 @@ impl Gallery {
         }
         parallax.rendering = true;
         let aimed = parallax.wanted;
-        cx.spawn(async move |this, cx| {
-            let view = cx
-                .background_spawn(async move {
-                    to_render_image(shift(&picture, &depth, aimed.0, aimed.1))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                let current = this.viewer.render_id == render_id;
-                let Some(parallax) = this.viewer.parallax_mut().filter(|_| current) else {
-                    // L'effet a été quitté entre-temps : cette vue ne sert plus.
-                    return cx.drop_image(view, None);
-                };
-                parallax.rendering = false;
-                let moved = parallax.wanted != aimed;
-                if let Some(previous) = this.viewer.picture.replace(view) {
-                    cx.drop_image(previous, None);
-                }
-                if moved {
-                    this.render_parallax(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || {
+                to_render_image(shift(&picture, &depth, aimed.0, aimed.1))
+        }, move |this, view, cx| {
+            let current = this.viewer.render_id == render_id;
+            let Some(parallax) = this.viewer.parallax_mut().filter(|_| current) else {
+                // L'effet a été quitté entre-temps : cette vue ne sert plus.
+                return cx.drop_image(view, None);
+            };
+            parallax.rendering = false;
+            let moved = parallax.wanted != aimed;
+            if let Some(previous) = this.viewer.picture.replace(view) {
+                cx.drop_image(previous, None);
+            }
+            if moved {
+                this.render_parallax(cx);
+            }
+            cx.notify();
+        });
     }
 
     /// Enregistre l'effet en page HTML autonome, à côté de la photo.
@@ -158,27 +144,20 @@ impl Gallery {
         parallax.note = Some("Enregistrement…".into());
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move { library.export_parallax(id, &picture, &depth) })
-                .await;
-            this.update(cx, |this, cx| {
-                let note = match &saved {
-                    Ok(path) => {
-                        cx.reveal_path(path);
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("Page enregistrée à côté de la photo : {name}")
-                    }
-                    Err(err) => super::words::said(&err),
-                };
-                if let Some(parallax) = this.viewer.parallax_mut() {
-                    parallax.note = Some(note);
+        Self::background(cx, move || library.export_parallax(id, &picture, &depth), move |this, saved, cx| {
+            let note = match &saved {
+                Ok(path) => {
+                    cx.reveal_path(path);
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    format!("Page enregistrée à côté de la photo : {name}")
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => super::words::said(&err),
+            };
+            if let Some(parallax) = this.viewer.parallax_mut() {
+                parallax.note = Some(note);
+            }
+            cx.notify();
+        });
     }
 
     /// Bandeau en bas de la photo pendant l'effet : consigne et actions.

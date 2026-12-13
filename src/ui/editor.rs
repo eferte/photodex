@@ -74,26 +74,19 @@ impl Gallery {
         let strokes_kept = strokes.len();
         self.viewer.message = Some("Enregistrement…".into());
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move { library.export_edited(id, &strokes, smart, &adjustments) })
-                .await;
-            this.update(cx, |this, cx| {
-                if saved.is_ok() && this.viewer.current() == Some(id) {
-                    this.viewer.kept = (adjustments, strokes_kept);
-                }
-                this.viewer.message = Some(match saved {
-                    Ok(path) => format!(
-                        "Copie enregistrée à côté de l'original : {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    Err(err) => super::words::said(&err),
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.export_edited(id, &strokes, smart, &adjustments), move |this, saved, cx| {
+            if saved.is_ok() && this.viewer.current() == Some(id) {
+                this.viewer.kept = (adjustments, strokes_kept);
+            }
+            this.viewer.message = Some(match saved {
+                Ok(path) => format!(
+                    "Copie enregistrée à côté de l'original : {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                Err(err) => super::words::said(&err),
+            });
+            cx.notify();
+        });
     }
 
     /// Enregistre une copie agrandie par le modèle que l'utilisateur vient de choisir.
@@ -103,26 +96,19 @@ impl Gallery {
         let (strokes, smart) = (self.viewer.strokes.clone(), self.viewer.smart_erase);
         self.viewer.message = Some("Agrandissement…".into());
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move { library.export_upscaled(id, &strokes, smart, &adjustments) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.viewer.message = Some(match &saved {
-                    Ok(path) => {
-                        cx.reveal_path(path);
-                        format!(
-                            "Photo agrandie enregistrée : {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                    }
-                    Err(err) => super::words::said(&err),
-                });
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.export_upscaled(id, &strokes, smart, &adjustments), move |this, saved, cx| {
+            this.viewer.message = Some(match &saved {
+                Ok(path) => {
+                    cx.reveal_path(path);
+                    format!(
+                        "Photo agrandie enregistrée : {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                }
+                Err(err) => super::words::said(&err),
+            });
+            cx.notify();
+        });
     }
 
     /// Active ou coupe la gomme par modèle ; propose le modèle s'il manque.

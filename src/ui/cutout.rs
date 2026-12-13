@@ -103,20 +103,15 @@ impl Gallery {
             note: None,
         });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let base = cx.background_spawn(async move { Arc::new(edit::apply(&source, &adjustments)) }).await;
-            this.update(cx, |this, cx| {
-                if this.viewer.current() == Some(id)
-                    && this.viewer.render_id == render_id
-                    && let Some(cutout) = this.viewer.cutout_mut()
-                {
-                    cutout.base = Some(base);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || Arc::new(edit::apply(&source, &adjustments)), move |this, base, cx| {
+            if this.viewer.current() == Some(id)
+                && this.viewer.render_id == render_id
+                && let Some(cutout) = this.viewer.cutout_mut()
+            {
+                cutout.base = Some(base);
+                cx.notify();
+            }
+        });
     }
 
     /// Revient à la photo entière.
@@ -237,20 +232,15 @@ impl Gallery {
         };
         self.viewer.render_id += 1;
         let render_id = self.viewer.render_id;
-        cx.spawn(async move |this, cx| {
-            let shown = cx.background_spawn(async move { to_render_image(preview(&base, &mask)) }).await;
-            this.update(cx, |this, cx| {
-                if this.viewer.render_id != render_id || this.viewer.cutout().is_none() {
-                    return cx.drop_image(shown, None);
-                }
-                if let Some(previous) = this.viewer.picture.replace(shown) {
-                    cx.drop_image(previous, None);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || to_render_image(preview(&base, &mask)), move |this, shown, cx| {
+            if this.viewer.render_id != render_id || this.viewer.cutout().is_none() {
+                return cx.drop_image(shown, None);
+            }
+            if let Some(previous) = this.viewer.picture.replace(shown) {
+                cx.drop_image(previous, None);
+            }
+            cx.notify();
+        });
     }
 
     /// Lance `select` en arrière-plan ; il reçoit la photo et la sélection
@@ -268,30 +258,24 @@ impl Gallery {
         cutout.busy = true;
         cutout.note = Some(note.into());
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let computed =
-                cx.background_spawn(async move { select(&base, current.as_deref()) }).await;
-            this.update(cx, |this, cx| {
-                if this.viewer.current() != Some(id) {
-                    return;
+        Self::background(cx, move || select(&base, current.as_deref()), move |this, computed, cx| {
+            if this.viewer.current() != Some(id) {
+                return;
+            }
+            let Some(cutout) = this.viewer.cutout_mut() else { return };
+            cutout.busy = false;
+            match computed {
+                Ok(mask) if mask.coverage() < 0.0005 => {
+                    cutout.note = Some("Rien n'a été trouvé à cet endroit.".into());
+                    cx.notify();
                 }
-                let Some(cutout) = this.viewer.cutout_mut() else { return };
-                cutout.busy = false;
-                match computed {
-                    Ok(mask) if mask.coverage() < 0.0005 => {
-                        cutout.note = Some("Rien n'a été trouvé à cet endroit.".into());
-                        cx.notify();
-                    }
-                    Ok(mask) => this.set_mask(Some(Arc::new(mask)), cx),
-                    Err(err) => {
-                        cutout.note = Some(super::words::said(&err));
-                        cx.notify();
-                    }
+                Ok(mask) => this.set_mask(Some(Arc::new(mask)), cx),
+                Err(err) => {
+                    cutout.note = Some(super::words::said(&err));
+                    cx.notify();
                 }
-            })
-            .ok();
-        })
-        .detach();
+            }
+        });
     }
 
     /// Enregistre la sélection en PNG à fond transparent, à côté de la photo.
@@ -303,26 +287,21 @@ impl Gallery {
         cutout.note = Some("Enregistrement…".into());
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let saved = cx.background_spawn(async move { library.export_cutout(id, &base, &mask) }).await;
-            this.update(cx, |this, cx| {
-                let note = match &saved {
-                    Ok(path) => {
-                        cx.reveal_path(path);
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("Image détourée enregistrée à côté de la photo : {name}")
-                    }
-                    Err(err) => super::words::said(&err),
-                };
-                if let Some(cutout) = this.viewer.cutout_mut() {
-                    cutout.busy = false;
-                    cutout.note = Some(note);
+        Self::background(cx, move || library.export_cutout(id, &base, &mask), move |this, saved, cx| {
+            let note = match &saved {
+                Ok(path) => {
+                    cx.reveal_path(path);
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    format!("Image détourée enregistrée à côté de la photo : {name}")
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => super::words::said(&err),
+            };
+            if let Some(cutout) = this.viewer.cutout_mut() {
+                cutout.busy = false;
+                cutout.note = Some(note);
+            }
+            cx.notify();
+        });
     }
 
     fn pick_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {

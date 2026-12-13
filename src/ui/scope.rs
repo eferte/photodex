@@ -52,35 +52,28 @@ impl Gallery {
         }
         cx.notify();
         let (library, search_id) = (self.library.clone(), self.search_id);
-        cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_spawn(async move {
-                    anyhow::Ok(match scope {
-                        Scope::Bursts => library.bursts()?,
-                        Scope::Similar(id) => vec![library.similar(id)?],
-                        _ => vec![library.failed_shots()?],
-                    })
+        Self::background(cx, move || {
+                anyhow::Ok(match scope {
+                    Scope::Bursts => library.bursts()?,
+                    Scope::Similar(id) => vec![library.similar(id)?],
+                    _ => vec![library.failed_shots()?],
                 })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.search_id != search_id {
-                    return;
-                }
-                this.searching = false;
-                match found {
-                    Ok(groups) => {
-                        if scope == Scope::Bursts {
-                            this.marks = marks(&groups);
-                        }
-                        this.results = Some(groups.concat());
+        }, move |this, found, cx| {
+            if this.search_id != search_id {
+                return;
+            }
+            this.searching = false;
+            match found {
+                Ok(groups) => {
+                    if scope == Scope::Bursts {
+                        this.marks = marks(&groups);
                     }
-                    Err(err) => this.notice = Some(super::words::said(&err)),
+                    this.results = Some(groups.concat());
                 }
-                this.reload(cx);
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => this.notice = Some(super::words::said(&err)),
+            }
+            this.reload(cx);
+        });
     }
 
     /// Photos du tri en cours, quand il se lit directement dans le catalogue.

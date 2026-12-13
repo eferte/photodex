@@ -303,23 +303,18 @@ impl Gallery {
         }
         cx.notify();
         let (library, search_id) = (self.library.clone(), self.search_id);
-        cx.spawn(async move |this, cx| {
-            let found = cx.background_spawn(async move { library.search(&query) }).await;
-            this.update(cx, |this, cx| {
-                // Une recherche plus récente a pu être lancée entre-temps.
-                if this.search_id != search_id {
-                    return;
-                }
-                this.searching = false;
-                match found {
-                    Ok(results) => this.results = Some(results),
-                    Err(err) => this.report("La recherche", &err),
-                }
-                this.reload(cx);
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.search(&query), move |this, found, cx| {
+            // Une recherche plus récente a pu être lancée entre-temps.
+            if this.search_id != search_id {
+                return;
+            }
+            this.searching = false;
+            match found {
+                Ok(results) => this.results = Some(results),
+                Err(err) => this.report("La recherche", &err),
+            }
+            this.reload(cx);
+        });
     }
 
     /// Indicateur affiché par-dessus la grille pendant une recherche.
@@ -348,17 +343,10 @@ impl Gallery {
             return;
         }
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move { thumbs::load(&library, source, &wanted) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.cache(source).insert(loaded);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || thumbs::load(&library, source, &wanted), move |this, loaded, cx| {
+            this.cache(source).insert(loaded);
+            cx.notify();
+        });
     }
 
     fn render_rows(
@@ -467,6 +455,20 @@ impl Gallery {
                         .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
                 ),
         )
+    }
+
+    /// Fait `work` hors du fil de l'interface, puis `then` avec son résultat,
+    /// si la fenêtre existe encore.
+    pub(super) fn background<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { work() }).await;
+            this.update(cx, |this, cx| then(this, result, cx)).ok();
+        })
+        .detach();
     }
 
     fn status(&self) -> String {

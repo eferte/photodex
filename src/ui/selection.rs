@@ -261,28 +261,23 @@ impl Gallery {
         self.notice = Some(format!("Mise à la corbeille de {}…", photos(ids.len())));
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let (gone, failure) = cx.background_spawn(async move { library.trash_media(&ids) }).await;
-            this.update(cx, |this, cx| {
-                // La visionneuse passe à la photo suivante si la sienne est partie.
-                if let Some(current) = this.viewer.current().filter(|current| gone.contains(current)) {
-                    let position = this.ids.iter().position(|&id| id == current).unwrap_or(0);
-                    let next = this.ids.iter().skip(position).chain(this.ids[..position].iter().rev());
-                    let next = next.copied().find(|id| !gone.contains(id));
-                    this.show(next, cx);
-                }
-                this.picked.retain(|id| !gone.contains(id));
-                this.pick_anchor = None;
-                this.notice = match failure {
-                    Some(err) => Some(format!("{} à la corbeille. Échec pour le reste : {err:#}", photos(gone.len()))),
-                    None => Some(format!("{} à la corbeille, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
-                };
-                this.reload(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        Self::background(cx, move || library.trash_media(&ids), move |this, (gone, failure), cx| {
+            // La visionneuse passe à la photo suivante si la sienne est partie.
+            if let Some(current) = this.viewer.current().filter(|current| gone.contains(current)) {
+                let position = this.ids.iter().position(|&id| id == current).unwrap_or(0);
+                let next = this.ids.iter().skip(position).chain(this.ids[..position].iter().rev());
+                let next = next.copied().find(|id| !gone.contains(id));
+                this.show(next, cx);
+            }
+            this.picked.retain(|id| !gone.contains(id));
+            this.pick_anchor = None;
+            this.notice = match failure {
+                Some(err) => Some(format!("{} à la corbeille. Échec pour le reste : {err:#}", photos(gone.len()))),
+                None => Some(format!("{} à la corbeille, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
+            };
+            this.reload(cx);
+            cx.notify();
+        });
     }
 
     /// Pastille « cochée » posée sur une vignette.

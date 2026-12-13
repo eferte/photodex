@@ -159,41 +159,34 @@ impl Gallery {
         viewer.mode = Mode::Avatar(Avatar { picture: None, attempt, faces, who, kind, tied, scene, effect, note: Some(note) });
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let drawn = cx
-                .background_spawn(async move {
-                    let picture = edit::apply(&source, &adjustments);
-                    let (avatar, drawn) = library.avatar(&picture, face, &template, kind, tied, attempt, effect)?;
-                    let shown = to_render_image(Picture {
-                        width: avatar.width,
-                        height: avatar.height,
-                        rgba: avatar.rgba.clone(),
-                    });
-                    anyhow::Ok((Arc::new(avatar), shown, drawn))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                let current = this.viewer.current() == Some(id) && this.viewer.render_id == render_id;
-                let avatar = this.viewer.avatar_mut().filter(|_| current);
-                match (drawn, avatar) {
-                    (Ok((picture, shown, drawn)), Some(avatar)) => {
-                        avatar.picture = Some(picture);
-                        // Les styles qui ne lisent pas la personne ne changent pas ce qu'on en a dit.
-                        avatar.kind = drawn.or(avatar.kind);
-                        avatar.note = None;
-                        if let Some(previous) = this.viewer.picture.replace(shown) {
-                            cx.drop_image(previous, None);
-                        }
+        Self::background(cx, move || {
+                let picture = edit::apply(&source, &adjustments);
+                let (avatar, drawn) = library.avatar(&picture, face, &template, kind, tied, attempt, effect)?;
+                let shown = to_render_image(Picture {
+                    width: avatar.width,
+                    height: avatar.height,
+                    rgba: avatar.rgba.clone(),
+                });
+                anyhow::Ok((Arc::new(avatar), shown, drawn))
+        }, move |this, drawn, cx| {
+            let current = this.viewer.current() == Some(id) && this.viewer.render_id == render_id;
+            let avatar = this.viewer.avatar_mut().filter(|_| current);
+            match (drawn, avatar) {
+                (Ok((picture, shown, drawn)), Some(avatar)) => {
+                    avatar.picture = Some(picture);
+                    // Les styles qui ne lisent pas la personne ne changent pas ce qu'on en a dit.
+                    avatar.kind = drawn.or(avatar.kind);
+                    avatar.note = None;
+                    if let Some(previous) = this.viewer.picture.replace(shown) {
+                        cx.drop_image(previous, None);
                     }
-                    (Ok((_, shown, _)), None) => cx.drop_image(shown, None),
-                    (Err(err), Some(avatar)) => avatar.note = Some(super::words::said(&err)),
-                    (Err(_), None) => {}
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                (Ok((_, shown, _)), None) => cx.drop_image(shown, None),
+                (Err(err), Some(avatar)) => avatar.note = Some(super::words::said(&err)),
+                (Err(_), None) => {}
+            }
+            cx.notify();
+        });
     }
 
     /// Retient la mise en scène (`scene`) ou l'effet sans modèle (`effect`,
@@ -250,25 +243,20 @@ impl Gallery {
         avatar.note = Some("Enregistrement…".into());
         cx.notify();
         let library = self.library.clone();
-        cx.spawn(async move |this, cx| {
-            let saved = cx.background_spawn(async move { library.export_avatar(id, &picture) }).await;
-            this.update(cx, |this, cx| {
-                let note = match &saved {
-                    Ok(path) => {
-                        cx.reveal_path(path);
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("Avatar enregistré à côté de la photo : {name}")
-                    }
-                    Err(err) => super::words::said(&err),
-                };
-                if let Some(avatar) = this.viewer.avatar_mut() {
-                    avatar.note = Some(note);
+        Self::background(cx, move || library.export_avatar(id, &picture), move |this, saved, cx| {
+            let note = match &saved {
+                Ok(path) => {
+                    cx.reveal_path(path);
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    format!("Avatar enregistré à côté de la photo : {name}")
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+                Err(err) => super::words::said(&err),
+            };
+            if let Some(avatar) = this.viewer.avatar_mut() {
+                avatar.note = Some(note);
+            }
+            cx.notify();
+        });
     }
 
     /// Bandeau en bas de l'avatar : style en cours, autre style, autre essai, enregistrer.
