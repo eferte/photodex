@@ -47,82 +47,78 @@ pub struct Progress {
     pub active: usize,
 }
 
+/// Ce qui lit les photos pour les rendre retrouvables.
+pub struct Readers {
+    pub analyzers: Vec<Box<dyn Analyzer>>,
+    pub text_encoder: Option<Box<dyn TextEncoder>>,
+    pub image_encoder: Option<Box<dyn ImageEncoder>>,
+    pub face_reader: Option<Box<dyn FaceReader>>,
+}
+
+/// Les outils à la demande de la visionneuse, un par fonction.
+pub struct Studio {
+    pub depth: Box<dyn DepthEstimator>,
+    pub cutter: Box<dyn SubjectCutter>,
+    pub picker: Box<dyn ObjectPicker>,
+    pub upscaler: Box<dyn Upscaler>,
+    pub inpainter: Box<dyn Inpainter>,
+    pub stylizer: Box<dyn Stylizer>,
+    pub painter: Box<dyn AvatarPainter>,
+}
+
+/// Avancement de l'analyse des photos.
+#[derive(Default)]
+struct Counts {
+    todo: AtomicUsize,
+    done: AtomicUsize,
+    /// Nombre d'analyses en cours.
+    active: AtomicUsize,
+}
+
 pub struct Library {
     open_catalog: CatalogFactory,
     source: Box<dyn MediaSource>,
-    analyzers: Vec<Box<dyn Analyzer>>,
-    text_encoder: Option<Box<dyn TextEncoder>>,
     images: Box<dyn ImageFiles>,
-    face_reader: Option<Box<dyn FaceReader>>,
-    depth: Box<dyn DepthEstimator>,
-    cutter: Box<dyn SubjectCutter>,
-    picker: Box<dyn ObjectPicker>,
-    upscaler: Box<dyn Upscaler>,
-    inpainter: Box<dyn Inpainter>,
-    stylizer: Box<dyn Stylizer>,
-    image_encoder: Option<Box<dyn ImageEncoder>>,
-    painter: Box<dyn AvatarPainter>,
+    readers: Readers,
+    studio: Studio,
+    models: Box<dyn ModelStore>,
+    preferences: Box<dyn Preferences>,
     /// Avancement, de 0 à 1, du long calcul en cours (agrandissement).
     task: Mutex<Option<f32>>,
     /// Numéro du dernier avatar demandé : un dessin plus ancien s'interrompt.
     avatar_run: std::sync::atomic::AtomicU64,
-    models: Box<dyn ModelStore>,
-    preferences: Box<dyn Preferences>,
     /// Puissance du poste, une fois mesurée.
     machine: std::sync::OnceLock<Machine>,
     /// Index de recherche et valeur de `done` au moment où il a été chargé.
     search_index: Mutex<Option<(usize, Arc<SearchIndex>)>>,
     indexing: Mutex<()>,
-    todo: AtomicUsize,
-    done: AtomicUsize,
-    active: AtomicUsize,
+    counts: Counts,
 }
 
 impl Library {
-    #[expect(clippy::too_many_arguments, reason = "un paramètre par port : c'est la composition")]
     pub fn new(
         open_catalog: CatalogFactory,
         source: Box<dyn MediaSource>,
-        analyzers: Vec<Box<dyn Analyzer>>,
-        text_encoder: Option<Box<dyn TextEncoder>>,
         images: Box<dyn ImageFiles>,
-        face_reader: Option<Box<dyn FaceReader>>,
-        depth: Box<dyn DepthEstimator>,
-        cutter: Box<dyn SubjectCutter>,
-        picker: Box<dyn ObjectPicker>,
-        upscaler: Box<dyn Upscaler>,
-        inpainter: Box<dyn Inpainter>,
-        stylizer: Box<dyn Stylizer>,
-        image_encoder: Option<Box<dyn ImageEncoder>>,
-        painter: Box<dyn AvatarPainter>,
+        readers: Readers,
+        studio: Studio,
         models: Box<dyn ModelStore>,
         preferences: Box<dyn Preferences>,
     ) -> Arc<Self> {
         Arc::new(Self {
             open_catalog,
             source,
-            analyzers,
-            text_encoder,
             images,
-            face_reader,
-            depth,
-            cutter,
-            picker,
-            upscaler,
-            inpainter,
-            stylizer,
-            image_encoder,
-            painter,
-            task: Mutex::new(None),
-            avatar_run: std::sync::atomic::AtomicU64::new(0),
+            readers,
+            studio,
             models,
             preferences,
+            task: Mutex::new(None),
+            avatar_run: std::sync::atomic::AtomicU64::new(0),
             machine: std::sync::OnceLock::new(),
             search_index: Mutex::new(None),
             indexing: Mutex::new(()),
-            todo: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            active: AtomicUsize::new(0),
+            counts: Counts::default(),
         })
     }
 
@@ -132,9 +128,9 @@ impl Library {
 
     pub fn progress(&self) -> Progress {
         Progress {
-            todo: self.todo.load(Relaxed),
-            done: self.done.load(Relaxed),
-            active: self.active.load(Relaxed),
+            todo: self.counts.todo.load(Relaxed),
+            done: self.counts.done.load(Relaxed),
+            active: self.counts.active.load(Relaxed),
         }
     }
 
@@ -214,28 +210,28 @@ impl Library {
 
     /// Relief de `picture`, par le modèle de profondeur retenu.
     pub fn depth(&self, picture: &Picture) -> Result<DepthMap> {
-        self.depth.depth(Path::new(self.model_files(feature::DEPTH)?[0]), picture)
+        self.studio.depth.depth(Path::new(self.model_files(feature::DEPTH)?[0]), picture)
     }
 
     /// Sujet principal de `picture`.
     pub fn cut_subject(&self, picture: &Picture) -> Result<Mask> {
-        let subject = self.cutter.subject(Path::new(self.model_files(feature::CUTOUT)?[0]), picture)?;
+        let subject = self.studio.cutter.subject(Path::new(self.model_files(feature::CUTOUT)?[0]), picture)?;
         // Le modèle d'affinage vient avec la sélection au clic : sans lui, le
         // contour reste tel quel.
         match self.model_files(feature::SELECT) {
-            Ok(files) => self.picker.refine(&files, picture, &subject),
+            Ok(files) => self.studio.picker.refine(&files, picture, &subject),
             Err(_) => Ok(subject),
         }
     }
 
     /// `mask` aux bords affinés d'après la photo : cheveux, contours flous.
     pub fn refine_mask(&self, picture: &Picture, mask: &Mask) -> Result<Mask> {
-        self.picker.refine(&self.model_files(feature::SELECT)?, picture, mask)
+        self.studio.picker.refine(&self.model_files(feature::SELECT)?, picture, mask)
     }
 
     /// Objet de `picture` que désignent les clics, bords affinés.
     pub fn pick_object(&self, picture: &Picture, clicks: &[Click]) -> Result<Mask> {
-        self.picker.pick(&self.model_files(feature::SELECT)?, picture, clicks)
+        self.studio.picker.pick(&self.model_files(feature::SELECT)?, picture, clicks)
     }
 
     /// `picture` après passage de la gomme. `smart` : par le modèle, qui
@@ -247,14 +243,14 @@ impl Library {
         let files = self.model_files(feature::ERASE)?;
         // Un trait à la fois : le modèle travaille sur la zone qui entoure le
         // trou, et deux trous éloignés lui feraient voir toute la photo de loin.
-        let mut erased = self.inpainter.fill(
+        let mut erased = self.studio.inpainter.fill(
             Path::new(files[0]),
             picture,
             &edit::hole(picture.width, picture.height, &strokes[..1]),
         )?;
         for stroke in &strokes[1..] {
             let hole = edit::hole(erased.width, erased.height, std::slice::from_ref(stroke));
-            erased = self.inpainter.fill(Path::new(files[0]), &erased, &hole)?;
+            erased = self.studio.inpainter.fill(Path::new(files[0]), &erased, &hole)?;
         }
         Ok(erased)
     }
@@ -281,7 +277,7 @@ impl Library {
     ) -> Result<PathBuf> {
         let files = self.model_files(feature::UPSCALE)?;
         let model = Path::new(files[0]);
-        let factor = self.upscaler.factor(model)?;
+        let factor = self.studio.upscaler.factor(model)?;
         let picture = self.edited(id, strokes, smart, adjustments)?;
         let points = picture.width as u64 * picture.height as u64 * (factor * factor) as u64;
         ensure!(
@@ -292,7 +288,7 @@ impl Library {
         );
         let set = |progress| *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = progress;
         set(Some(0.0));
-        let upscaled = self.upscaler.upscale(model, &picture, &|progress| set(Some(progress)));
+        let upscaled = self.studio.upscaler.upscale(model, &picture, &|progress| set(Some(progress)));
         set(None);
         let (_, path) = self.beside(id, &format!("x{factor}"), "jpg")?;
         self.images.save_jpeg(&upscaled?, &path)?;
@@ -322,7 +318,7 @@ impl Library {
     /// Ce que le lecteur d'images voit de la personne du portrait : âge et
     /// sexe apparents, cheveux, peau, lunettes, barbe.
     fn looks(&self, portrait: &Picture) -> Result<Looks> {
-        let (images, texts) = (self.image_encoder.as_ref(), self.text_encoder.as_ref());
+        let (images, texts) = (self.readers.image_encoder.as_ref(), self.readers.text_encoder.as_ref());
         let (images, texts) = images.zip(texts).context("lecture du portrait indisponible")?;
         let seen = images.encode_image(portrait)?;
         let score = |phrase: &str| match texts.encode(phrase) {
@@ -358,7 +354,7 @@ impl Library {
         }
         let files = self.model_files(feature::AVATAR)?;
         if !files[0].starts_with(PAINTED) {
-            return Ok((self.stylizer.stylize(Path::new(files[0]), &portrait)?, None));
+            return Ok((self.studio.stylizer.stylize(Path::new(files[0]), &portrait)?, None));
         }
         let set = |progress| *self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = progress;
         set(Some(0.0));
@@ -372,7 +368,7 @@ impl Library {
         let instruction = avatar::instruction(template, &who);
         // Une autre demande d'avatar est arrivée : ce dessin ne sert plus.
         let wanted = || self.avatar_run.load(SeqCst) == run;
-        let painted = self.painter.paint(&files, &portrait, &instruction, attempt, &|progress| {
+        let painted = self.studio.painter.paint(&files, &portrait, &instruction, attempt, &|progress| {
             if wanted() {
                 set(Some(progress));
             }
@@ -486,7 +482,7 @@ impl Library {
     /// Enregistre et nomme un visage que l'utilisateur a entouré à la main
     /// (`bounds` en fractions de l'image).
     pub fn tag_face(&self, media: MediaId, bounds: [f32; 4], name: &str) -> Result<()> {
-        let reader = self.face_reader.as_ref().context("les modèles de visages sont absents")?;
+        let reader = self.readers.face_reader.as_ref().context("les modèles de visages sont absents")?;
         let mut catalog = self.catalog()?;
         // Un visage déjà connu à cet endroit (par exemple d'une personne mise à
         // la corbeille, donc sans cadre) est nommé tel quel, avec tout son groupe.
@@ -569,7 +565,7 @@ impl Library {
         let allowed = |id: MediaId| featured.as_ref().is_none_or(|featured| featured.contains(&id));
         let mut found: Vec<MediaId> =
             written(&catalog.texts()?, &description).into_iter().filter(|id| allowed(*id)).collect();
-        let encoder = match &self.text_encoder {
+        let encoder = match &self.readers.text_encoder {
             Some(encoder) if !description.is_empty() => encoder,
             _ if found.is_empty() => return Ok(featuring.unwrap_or_default()),
             _ => return Ok(found),
@@ -583,7 +579,7 @@ impl Library {
 
     /// Proximités d'une description avec toute la bibliothèque, pour régler la recherche.
     pub fn search_scores(&self, description: &str) -> Result<Vec<(f32, MediaId)>> {
-        let encoder = self.text_encoder.as_ref().context("recherche indisponible")?;
+        let encoder = self.readers.text_encoder.as_ref().context("recherche indisponible")?;
         Ok(self.search_index()?.scored(&encoder.encode(description)?))
     }
 
@@ -637,7 +633,7 @@ impl Library {
 
     /// Index en mémoire, rechargé quand l'indexation a avancé depuis.
     fn search_index(&self) -> Result<Arc<SearchIndex>> {
-        let done = self.done.load(Relaxed);
+        let done = self.counts.done.load(Relaxed);
         let mut cached = self.search_index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((stamp, index)) = cached.as_ref()
             && *stamp == done
@@ -671,10 +667,10 @@ impl Library {
         struct Active(Arc<Library>);
         impl Drop for Active {
             fn drop(&mut self) {
-                self.0.active.fetch_sub(1, Relaxed);
+                self.0.counts.active.fetch_sub(1, Relaxed);
             }
         }
-        self.active.fetch_add(1, Relaxed);
+        self.counts.active.fetch_add(1, Relaxed);
         let active = Active(self.clone());
         std::thread::spawn(move || {
             if let Err(err) = active.0.index(roots) {
@@ -697,14 +693,14 @@ impl Library {
         // Les analyseurs qui lisent le fichier passent ensemble, pour ne lire
         // chaque photo qu'une fois ; ceux qui lisent la vignette viennent après.
         let (on_thumbnails, on_files): (Vec<&dyn Analyzer>, Vec<&dyn Analyzer>) =
-            self.analyzers.iter().map(Box::as_ref).filter(|a| a.ready()).partition(|a| a.uses_thumbnail());
+            self.readers.analyzers.iter().map(Box::as_ref).filter(|a| a.ready()).partition(|a| a.uses_thumbnail());
         self.run_on_files(catalog.as_mut(), &on_files)?;
         for analyzer in on_thumbnails {
             self.run_on_thumbnails(catalog.as_mut(), analyzer)?;
         }
         group_faces(catalog.as_mut())?;
         merge_lookalikes(catalog.as_mut())?;
-        let in_service: Vec<&str> = self.analyzers.iter().map(|analyzer| analyzer.name()).collect();
+        let in_service: Vec<&str> = self.readers.analyzers.iter().map(|analyzer| analyzer.name()).collect();
         catalog.prune(&in_service)
     }
 
@@ -734,7 +730,7 @@ impl Library {
             }
         }
         let work: Vec<(Media, Vec<usize>)> = work.into_values().collect();
-        self.todo.fetch_add(work.len(), Relaxed);
+        self.counts.todo.fetch_add(work.len(), Relaxed);
         for (n, batch) in work.chunks(BATCH).enumerate() {
             // Calcul en parallèle, écriture d'un lot à la fois. Un fichier
             // inaccessible (disque débranché) reste en attente.
@@ -768,7 +764,7 @@ impl Library {
                     catalog.record(analyzer.name(), analyzer.version(), results)?;
                 }
             }
-            self.done.fetch_add(batch.len(), Relaxed);
+            self.counts.done.fetch_add(batch.len(), Relaxed);
             // Les personnes apparaissent au fil de l'indexation, pas seulement à la fin.
             if n % GROUP_EVERY == GROUP_EVERY - 1 {
                 group_faces(catalog)?;
@@ -782,7 +778,7 @@ impl Library {
     fn run_on_thumbnails(&self, catalog: &mut dyn Catalog, analyzer: &dyn Analyzer) -> Result<()> {
         let (name, version) = (analyzer.name(), analyzer.version());
         let pending = catalog.pending(name, version)?;
-        self.todo.fetch_add(pending.len(), Relaxed);
+        self.counts.todo.fetch_add(pending.len(), Relaxed);
         let mut pending = pending.into_iter();
         loop {
             let mut batch: Vec<Media> = pending.by_ref().take(BATCH).collect();
@@ -802,7 +798,7 @@ impl Library {
                 .filter(|(_, findings)| !failed(findings))
                 .collect();
             catalog.record(name, version, results)?;
-            self.done.fetch_add(size, Relaxed);
+            self.counts.done.fetch_add(size, Relaxed);
         }
     }
 }
@@ -845,4 +841,194 @@ fn merge_lookalikes(catalog: &mut dyn Catalog) -> Result<()> {
         catalog.merge_persons(absorbed, kept, false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::sqlite::SqliteCatalog;
+    use std::path::Path;
+
+    /// Tous les ports à la fois : un disque imaginaire, et des outils qui ne
+    /// servent pas dans ces essais.
+    #[derive(Default)]
+    struct Fake {
+        /// Fichiers présents sur le disque imaginaire.
+        present: Mutex<HashSet<PathBuf>>,
+        /// Fichiers que la corbeille refuse.
+        stuck: HashSet<PathBuf>,
+    }
+
+    impl MediaSource for Arc<Fake> {
+        fn list(&self, _: &Path) -> Option<Vec<FoundFile>> {
+            None
+        }
+        fn is_available(&self, path: &Path) -> bool {
+            self.present.lock().unwrap().contains(path)
+        }
+        fn trash(&self, path: &Path) -> Result<()> {
+            anyhow::ensure!(!self.stuck.contains(path), "fichier verrouillé");
+            self.present.lock().unwrap().remove(path);
+            Ok(())
+        }
+    }
+
+    impl ImageFiles for Arc<Fake> {
+        fn load(&self, _: &Path, _: u32) -> Result<Picture> {
+            unimplemented!()
+        }
+        fn details(&self, _: &Path) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn save_jpeg(&self, _: &Picture, path: &Path) -> Result<()> {
+            self.save_png(&Picture { width: 0, height: 0, rgba: Vec::new() }, path)
+        }
+        fn save_png(&self, _: &Picture, path: &Path) -> Result<()> {
+            anyhow::ensure!(self.present.lock().unwrap().insert(path.to_path_buf()), "fichier écrasé : {}", path.display());
+            Ok(())
+        }
+        fn save_parallax(&self, picture: &Picture, _: &DepthMap, _: &str, path: &Path) -> Result<()> {
+            self.save_png(picture, path)
+        }
+    }
+
+    impl DepthEstimator for Fake {
+        fn depth(&self, _: &Path, _: &Picture) -> Result<DepthMap> {
+            unimplemented!()
+        }
+    }
+    impl SubjectCutter for Fake {
+        fn subject(&self, _: &Path, _: &Picture) -> Result<Mask> {
+            unimplemented!()
+        }
+    }
+    impl ObjectPicker for Fake {
+        fn pick(&self, _: &[&str], _: &Picture, _: &[Click]) -> Result<Mask> {
+            unimplemented!()
+        }
+        fn refine(&self, _: &[&str], _: &Picture, _: &Mask) -> Result<Mask> {
+            unimplemented!()
+        }
+    }
+    impl Upscaler for Fake {
+        fn factor(&self, _: &Path) -> Result<usize> {
+            unimplemented!()
+        }
+        fn upscale(&self, _: &Path, _: &Picture, _: &(dyn Fn(f32) + Sync)) -> Result<Picture> {
+            unimplemented!()
+        }
+    }
+    impl Inpainter for Fake {
+        fn fill(&self, _: &Path, _: &Picture, _: &[bool]) -> Result<Picture> {
+            unimplemented!()
+        }
+    }
+    impl Stylizer for Fake {
+        fn stylize(&self, _: &Path, _: &Picture) -> Result<Picture> {
+            unimplemented!()
+        }
+    }
+    impl AvatarPainter for Fake {
+        fn paint(&self, _: &[&str], _: &Picture, _: &str, _: u64, _: &(dyn Fn(f32) -> bool + Sync)) -> Result<Picture> {
+            unimplemented!()
+        }
+    }
+    impl ModelStore for Fake {
+        fn packs(&self) -> Vec<ModelPack> {
+            Vec::new()
+        }
+        fn set_sources(&self, _: Vec<String>) {}
+        fn download(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+    }
+    impl Preferences for Fake {
+        fn locations(&self) -> Locations {
+            unimplemented!()
+        }
+        fn model_choice(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn set_model_choice(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn model_sources(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn set_model_sources(&self, _: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn set_location(&self, _: Location, _: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Une bibliothèque de deux photos, `a.jpg` et `b.jpg`, sur le disque `disk`.
+    /// Rend aussi le fichier de son index, à effacer en fin d'essai.
+    fn library(name: &str, disk: Fake) -> (Arc<Library>, Arc<Fake>, PathBuf) {
+        let index = std::env::temp_dir().join(format!("photodex-essai-{}-{name}.db", std::process::id()));
+        std::fs::remove_file(&index).ok();
+        drop(SqliteCatalog::open(&index).unwrap());
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO roots(id, path) VALUES (1, '/photos');
+                 INSERT INTO media(id, root_id, rel_path, kind, size, mtime, taken_at) VALUES
+                 (1, 1, 'a.jpg', 0, 1, 1, '2024-01-01 00:00:00'), (2, 1, 'b.jpg', 0, 1, 1, '2024-01-02 00:00:00');",
+            )
+            .unwrap();
+        let disk = Arc::new(disk);
+        let kept = index.clone();
+        disk.present.lock().unwrap().extend(["/photos/a.jpg".into(), "/photos/b.jpg".into()]);
+        let library = Library::new(
+            Box::new(move || Ok(Box::new(SqliteCatalog::open(&index)?) as Box<dyn Catalog>)),
+            Box::new(disk.clone()),
+            Box::new(disk.clone()),
+            Readers { analyzers: Vec::new(), text_encoder: None, image_encoder: None, face_reader: None },
+            Studio {
+                depth: Box::new(Fake::default()),
+                cutter: Box::new(Fake::default()),
+                picker: Box::new(Fake::default()),
+                upscaler: Box::new(Fake::default()),
+                inpainter: Box::new(Fake::default()),
+                stylizer: Box::new(Fake::default()),
+                painter: Box::new(Fake::default()),
+            },
+            Box::new(Fake::default()),
+            Box::new(Fake::default()),
+        );
+        (library, disk, kept)
+    }
+
+    fn picture() -> (Picture, Mask) {
+        (Picture { width: 1, height: 1, rgba: vec![0; 4] }, Mask { width: 1, height: 1, values: vec![255] })
+    }
+
+    #[test]
+    fn a_copy_never_takes_the_place_of_a_file_already_there() {
+        let (library, disk, index) = library("copies", Fake::default());
+        let (picture, mask) = picture();
+        let first = library.export_cutout(1, &picture, &mask).unwrap();
+        let second = library.export_cutout(1, &picture, &mask).unwrap();
+        assert_eq!(first, Path::new("/photos/a_detoure.png"));
+        assert_eq!(second, Path::new("/photos/a_detoure2.png"));
+        // L'original est toujours là, et rien n'a été écrasé.
+        assert!(disk.is_available(Path::new("/photos/a.jpg")));
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn only_the_photos_really_trashed_leave_the_library() {
+        let stuck = Fake { stuck: HashSet::from(["/photos/b.jpg".into()]), ..Fake::default() };
+        let (library, disk, index) = library("corbeille", stuck);
+        let (gone, failure) = library.trash_media(&[1, 2]);
+        assert_eq!(gone, vec![1]);
+        assert!(failure.is_some());
+        assert_eq!(library.catalog().unwrap().media_ids(None).unwrap(), vec![2]);
+        assert!(!disk.is_available(Path::new("/photos/a.jpg")) && disk.is_available(Path::new("/photos/b.jpg")));
+        std::fs::remove_file(index).ok();
+    }
 }
