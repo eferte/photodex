@@ -15,7 +15,8 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
-$revision = "786ac39"   # étiquette master-1239-786ac39 de stable-diffusion.cpp
+# Empreinte complète du commit : une étiquette du même nom ne peut pas la détourner.
+$revision = "786ac39b36526c7d1b880b4f5bb316d278dc7b75"   # étiquette master-1239-786ac39 de stable-diffusion.cpp
 $dist     = "dist\Photodex"
 $models   = if ($env:PHOTODEX_MODELS) { $env:PHOTODEX_MODELS } else { "$env:USERPROFILE\.photodex\models" }
 $work     = Join-Path $env:TEMP "photodex-engine"
@@ -26,7 +27,8 @@ if ($LASTEXITCODE -ne 0) { throw "la compilation de Photodex a échoué" }
 # Moteur des avatars : version figée, compilé sans chiffrement réseau.
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 git clone --quiet https://github.com/leejet/stable-diffusion.cpp $work
-git -C $work checkout --quiet $revision
+git -C $work checkout --quiet --detach $revision
+if ((git -C $work rev-parse HEAD) -ne $revision) { throw "révision inattendue du moteur" }
 git -C $work submodule update --init --recursive --quiet
 cmake -S $work -B "$work\build" -DSD_VULKAN=OFF -DSD_OPENSSL=OFF
 cmake --build "$work\build" --config Release --target sd-cli

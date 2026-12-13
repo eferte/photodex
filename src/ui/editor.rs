@@ -63,10 +63,11 @@ impl Gallery {
         cx.notify();
     }
 
-    fn save_copy(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_copy(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.viewer.current() else { return };
         let (library, adjustments) = (self.library.clone(), self.viewer.adjustments);
         let (strokes, smart) = (self.viewer.strokes.clone(), self.viewer.smart_erase);
+        let strokes_kept = strokes.len();
         self.viewer.message = Some("Enregistrement…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -74,6 +75,9 @@ impl Gallery {
                 .background_spawn(async move { library.export_edited(id, &strokes, smart, &adjustments) })
                 .await;
             this.update(cx, |this, cx| {
+                if saved.is_ok() && this.viewer.current() == Some(id) {
+                    this.viewer.kept = (adjustments, strokes_kept);
+                }
                 this.viewer.message = Some(match saved {
                     Ok(path) => format!(
                         "Copie enregistrée : {}",

@@ -741,7 +741,17 @@ impl Library {
                 .par_iter()
                 .filter(|(media, _)| self.source.is_available(&media.path))
                 .flat_map_iter(|(media, pending)| {
-                    pending.iter().map(move |&i| (i, media.id, analyzers[i].analyze(media)))
+                    pending.iter().map(move |&i| {
+                        // Un fichier qui fait planter un décodeur ne doit pas
+                        // arrêter l'indexation ni être réessayé sans fin : il
+                        // est tenu pour analysé, sans résultat.
+                        let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analyzers[i].analyze(media)));
+                        let findings = analysed.unwrap_or_else(|_| {
+                            eprintln!("analyse « {} » de {} abandonnée", analyzers[i].name(), media.path.display());
+                            Vec::new()
+                        });
+                        (i, media.id, findings)
+                    })
                 })
                 .collect();
             let mut by_analyzer: Vec<Vec<(MediaId, Vec<Finding>)>> =

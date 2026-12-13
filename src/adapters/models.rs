@@ -457,10 +457,11 @@ impl LocalModels {
         }
     }
 
-    fn adopt_file(source: &Path, target: &Path, sha256: &str) -> Result<()> {
+    /// Empreinte SHA-256 du fichier, en hexadécimal.
+    fn digest(path: &Path) -> Result<String> {
         use sha2::Digest;
         let mut hasher = sha2::Sha256::new();
-        let (mut reader, mut buffer) = (std::fs::File::open(source)?, vec![0u8; 1 << 16]);
+        let (mut reader, mut buffer) = (std::fs::File::open(path)?, vec![0u8; 1 << 20]);
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
@@ -468,8 +469,51 @@ impl LocalModels {
             }
             hasher.update(&buffer[..read]);
         }
-        let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        if digest != sha256 {
+        Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// Écarte, avant tout usage, les fichiers de modèles présents dont
+    /// l'empreinte n'est pas celle de la liste : copiés à la main, livrés à
+    /// côté de l'exécutable ou altérés depuis. Un fichier écarté est renommé
+    /// (`.refuse`) et sera téléchargé de nouveau.
+    ///
+    /// Calculer l'empreinte de plusieurs gigaoctets prend des secondes :
+    /// `record` retient les fichiers déjà contrôlés, reconnus à leur taille
+    /// et à leur date. Rend les fichiers écartés.
+    pub fn verify(&self, record: &Path) -> Vec<&'static str> {
+        let known = std::fs::read_to_string(record).unwrap_or_default();
+        let (mut lines, mut refused) = (Vec::new(), Vec::new());
+        for file in PACKS.iter().flat_map(|pack| pack.files) {
+            let path = self.dir.join(file.path);
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if meta.len() != file.size {
+                // Incomplet ou étranger : jamais chargé, le téléchargement le remplacera.
+                continue;
+            }
+            let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            let line = format!("{}\t{}\t{}\t{}", file.path, file.size, modified.map_or(0, |time| time.as_nanos()), file.sha256);
+            if known.lines().any(|seen| seen == line) {
+                lines.push(line);
+                continue;
+            }
+            match Self::digest(&path) {
+                Ok(digest) if digest == file.sha256 => lines.push(line),
+                checked => {
+                    let reason = checked.map_or_else(|err| format!("{err:#}"), |_| "empreinte inattendue".to_string());
+                    eprintln!("modèle {} écarté : {reason}", file.path);
+                    let _ = std::fs::rename(&path, path.with_extension("refuse"));
+                    refused.push(file.path);
+                }
+            }
+        }
+        if let Err(err) = std::fs::write(record, lines.join("\n") + "\n") {
+            eprintln!("registre des modèles vérifiés : {err:#}");
+        }
+        refused
+    }
+
+    fn adopt_file(source: &Path, target: &Path, sha256: &str) -> Result<()> {
+        if Self::digest(source)? != sha256 {
             bail!("empreinte inattendue, fichier refusé");
         }
         if let Some(parent) = target.parent() {
@@ -641,6 +685,20 @@ impl ModelStore for LocalModels {
 #[cfg(test)]
 mod smoke {
     use super::*;
+
+    #[test]
+    fn a_model_with_the_right_name_and_size_but_other_content_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("photodex-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = PACKS.iter().flat_map(|pack| pack.files).min_by_key(|file| file.size).unwrap();
+        let path = dir.join("models").join(file.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0u8; file.size as usize]).unwrap();
+        let store = LocalModels::new(dir.join("models"), Vec::new());
+        assert_eq!(store.verify(&dir.join("vus.txt")), [file.path]);
+        assert!(!path.exists() && path.with_extension("refuse").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Essai manuel : télécharge le lot « visages » (39 Mo) puis le supprime.
     /// `PHOTODEX_OUT=dossier cargo test --release downloads_and_deletes -- --ignored --nocapture`

@@ -85,6 +85,8 @@ fn main() {
     for shipped in beside_exe(&["models", "../Resources/models"]) {
         store.adopt(&shipped);
     }
+    // Aucun modèle n'est chargé sans que son empreinte ait été contrôlée.
+    store.verify(&data_dir.join("modeles-verifies.txt"));
     let faces = FaceAnalyzer::new(&models);
     analyzers.push(Box::new(SiglipImages::new(&models)));
     analyzers.push(Box::new(faces.clone()));

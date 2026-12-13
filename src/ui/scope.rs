@@ -166,7 +166,7 @@ impl Gallery {
         self.reload(cx);
     }
 
-    fn delete_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
+    pub(super) fn delete_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
         self.notice = Some(match self.catalog.delete_album(album) {
             Ok(()) => "Album supprimé ; ses photos restent dans la bibliothèque.".to_string(),
             Err(err) => format!("{err:#}"),
@@ -221,7 +221,7 @@ impl Gallery {
                 }))
                 .children(shown.map(|album| {
                     tag(("album-delete", 0), "Supprimer l'album".into(), false)
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete_album(album, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask(super::selection::Confirm::DeleteAlbum(album), window, cx)))
                 }))
                 .child(div().px_2().text_xs().text_color(rgb(0x909090)).child(hint)),
         )

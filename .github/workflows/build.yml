@@ -24,9 +24,9 @@ jobs:
     name: Mac (Apple Silicon)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # La version de Rust est celle de rust-toolchain.toml.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Tests
         run: cargo test --release
       - name: Moteur des avatars
@@ -39,7 +39,7 @@ jobs:
       # ditto garde la signature et les droits d'exécution, que zip perdrait.
       - name: Archive
         run: ditto -c -k --keepParent dist/Photodex.app Photodex-mac.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Photodex-mac
           path: Photodex-mac.zip
@@ -49,8 +49,8 @@ jobs:
     name: Windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Tests
         run: cargo test --release
       - name: Application et moteur des avatars
@@ -58,7 +58,7 @@ jobs:
         run: scripts\build-windows.ps1
         env:
           PHOTODEX_MODELS: ${{ runner.temp }}\models
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Photodex-windows
           path: dist/Photodex

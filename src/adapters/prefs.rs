@@ -31,6 +31,8 @@ impl FilePreferences {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
+        // Une valeur sur plusieurs lignes écrirait d'autres réglages à son insu.
+        anyhow::ensure!(!value.contains(['\n', '\r']), "valeur de réglage sur plusieurs lignes refusée");
         let path = self.data_dir.join(FILE);
         let mut lines: Vec<String> = std::fs::read_to_string(&path)
             .unwrap_or_default()
@@ -82,7 +84,8 @@ impl Preferences for FilePreferences {
     fn model_sources(&self) -> Vec<String> {
         let chosen: Vec<String> = self
             .value(SOURCES)
-            .map(|sources| sources.split_whitespace().map(str::to_string).collect())
+            // Chiffré ou rien, même si le fichier a été modifié à la main.
+            .map(|sources| sources.split_whitespace().filter(|source| source.starts_with("https://")).map(str::to_string).collect())
             .unwrap_or_default();
         if chosen.is_empty() { vec![DEFAULT_SOURCE.to_string()] } else { chosen }
     }

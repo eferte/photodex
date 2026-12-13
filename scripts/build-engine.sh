@@ -7,14 +7,16 @@
 # Usage : scripts/build-engine.sh [dossier de destination]
 set -eu
 
-REVISION=786ac39                       # étiquette master-1239-786ac39
+# Empreinte complète du commit : une étiquette du même nom ne peut pas la détourner.
+REVISION=786ac39b36526c7d1b880b4f5bb316d278dc7b75   # étiquette master-1239-786ac39
 SOURCE=https://github.com/leejet/stable-diffusion.cpp
 DEST=${1:-"$HOME/.photodex/engines"}
 WORK=${TMPDIR:-/tmp}/photodex-engine
 
 rm -rf "$WORK"
 git clone --quiet "$SOURCE" "$WORK"
-git -C "$WORK" checkout --quiet "$REVISION"
+git -C "$WORK" checkout --quiet --detach "$REVISION"
+[ "$(git -C "$WORK" rev-parse HEAD)" = "$REVISION" ] || { echo "révision inattendue du moteur" >&2; exit 1; }
 git -C "$WORK" submodule update --init --recursive --quiet
 
 BACKEND=""

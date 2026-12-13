@@ -43,7 +43,7 @@ impl Gallery {
     fn merge_into_selected(&mut self, other: PersonId, cx: &mut Context<Self>) {
         let Some(selected) = self.selected else { return };
         if let Err(err) = self.catalog.merge_persons(other, selected, true) {
-            eprintln!("fusion : {err:#}");
+            self.report("La fusion", &err);
         }
         self.find_lookalikes();
         self.reload(cx);
@@ -52,7 +52,7 @@ impl Gallery {
     /// Met la personne à la corbeille, ou l'en ressort si on regarde la corbeille.
     pub(super) fn trash_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
         if let Err(err) = self.catalog.trash_person(id, !self.trash_view) {
-            eprintln!("corbeille : {err:#}");
+            self.report("La mise à l'écart de la personne", &err);
         } else if !self.trash_view {
             self.notice = Some(
                 "Cette personne n'est plus proposée ; ses photos ne sont pas touchées. Pour la retrouver : « Corbeille » à droite des personnes, puis ↩ sur son portrait.".into(),
@@ -79,9 +79,15 @@ impl Gallery {
 
     /// « Cette personne n'est pas sur cette photo » : la photo quitte ses résultats.
     pub(super) fn not_on_photo(&mut self, media: crate::domain::MediaId, cx: &mut Context<Self>) {
-        let Some(person) = self.filtered_person().map(|person| person.id) else { return };
-        if let Err(err) = self.catalog.detach_person(media, person) {
-            eprintln!("retrait : {err:#}");
+        let Some((person, name)) = self.filtered_person().map(|person| (person.id, person.name.clone())) else { return };
+        match self.catalog.detach_person(media, person) {
+            Err(err) => self.report("Le retrait", &err),
+            Ok(()) => {
+                let name = name.unwrap_or_else(|| "cette personne".to_string());
+                self.notice = Some(format!(
+                    "Photo retirée de {name} ; le fichier n'est pas touché. Pour revenir en arrière : ouvrez la photo, cliquez sur le visage et redonnez-lui son nom."
+                ));
+            }
         }
         if let Some(results) = &mut self.results {
             results.retain(|id| *id != media);
@@ -101,7 +107,7 @@ impl Gallery {
     fn undo_merge(&mut self, cx: &mut Context<Self>) {
         match self.catalog.undo_merge() {
             Ok(restored) => self.selected = restored.filter(|_| !self.trash_view),
-            Err(err) => eprintln!("annulation : {err:#}"),
+            Err(err) => self.report("L'annulation", &err),
         }
         self.name.text.clear();
         self.find_lookalikes();
@@ -158,7 +164,7 @@ impl Gallery {
         match self.catalog.name_person(id, &self.name.text) {
             // Si le nom existait déjà, les deux personnes ont été fusionnées.
             Ok(kept) => self.selected = Some(kept),
-            Err(err) => eprintln!("nommage : {err:#}"),
+            Err(err) => self.report("L'enregistrement du nom", &err),
         }
         self.find_lookalikes();
         self.reload(cx);

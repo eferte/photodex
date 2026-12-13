@@ -6,7 +6,82 @@ use super::settings::action;
 use crate::domain::MediaId;
 use gpui::{Context, Modifiers, Window, div, prelude::*, px, rgb, rgba};
 
+/// Question posée avant un geste qui ferait perdre quelque chose.
+#[derive(Clone, Copy)]
+pub(super) enum Confirm {
+    /// Quitter la photo retouchée pour une autre (`None` : fermer la visionneuse).
+    LeaveEdits(Option<MediaId>),
+    DeleteAlbum(crate::domain::AlbumId),
+}
+
 impl Gallery {
+    /// Pose la question `confirm` ; Entrée l'accepte, Échap l'annule.
+    pub(super) fn ask(&mut self, confirm: Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        // Le focus quitte le bouton cliqué : Entrée doit répondre, pas le rejouer.
+        match self.viewer.current() {
+            Some(_) => self.viewer.focus_root(window, cx),
+            None => self.grid_focus.focus(window, cx),
+        }
+        self.confirm = Some(confirm);
+        cx.notify();
+    }
+
+    fn answered(&mut self, cx: &mut Context<Self>) {
+        match self.confirm.take() {
+            Some(Confirm::LeaveEdits(next)) => self.show(next, cx),
+            Some(Confirm::DeleteAlbum(album)) => self.delete_album(album, cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// La carte de la question en cours, autre que la corbeille.
+    fn render_question(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let (title, detail, yes) = match self.confirm? {
+            Confirm::LeaveEdits(_) => (
+                "Abandonner les retouches de cette photo ?".to_string(),
+                "Elles ne sont pas enregistrées. « Enregistrer une copie » les garde dans un nouveau fichier, à côté de l'original.",
+                "Abandonner (Entrée)",
+            ),
+            Confirm::DeleteAlbum(album) => (
+                match self.albums.iter().find(|other| other.id == album) {
+                    Some(album) => format!("Supprimer l'album « {} » ?", album.name),
+                    None => "Supprimer cet album ?".to_string(),
+                },
+                "Le classement de ses photos est perdu. Les photos, elles, restent dans la bibliothèque.",
+                "Supprimer l'album (Entrée)",
+            ),
+        };
+        let cancel = action("question-cancel", "Annuler (Échap)").on_click(cx.listener(|this, _, _, cx| {
+            this.confirm = None;
+            cx.notify();
+        }));
+        let keep = matches!(self.confirm, Some(Confirm::LeaveEdits(_))).then(|| {
+            action("question-keep", "Enregistrer une copie").on_click(cx.listener(|this, _, _, cx| {
+                this.confirm = None;
+                this.save_copy(cx);
+            }))
+        });
+        let accept = action("question-yes", yes).bg(rgb(0x8f2f2f)).on_click(cx.listener(|this, _, _, cx| this.answered(cx)));
+        Some(
+            div()
+                .id("question")
+                .occlude()
+                .w(px(460.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(0x262626))
+                .border_1()
+                .border_color(rgb(0x4a4a4a))
+                .child(div().text_base().child(title))
+                .child(div().text_color(rgb(0x909090)).child(detail))
+                .child(div().flex().flex_wrap().justify_end().gap_2().child(cancel).children(keep).child(accept)),
+        )
+    }
+
     /// Clic sur une vignette : Cmd coche ou décoche, Maj coche une plage. Le
     /// clic simple ouvre la photo ; dès qu'une photo est cochée, il coche ou
     /// décoche, pour en choisir plusieurs sans rien ouvrir.
@@ -140,6 +215,18 @@ impl Gallery {
 
     /// Touche reçue pendant la demande de confirmation. Vrai si elle est traitée.
     pub(super) fn confirm_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.confirm.is_some() {
+            match key {
+                "enter" => self.answered(cx),
+                "escape" => {
+                    self.confirm = None;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return true;
+        }
         if self.confirm_trash.is_none() {
             return false;
         }
@@ -226,13 +313,78 @@ impl Gallery {
     }
 
     /// Dernier message de la corbeille, sous la barre du haut.
-    pub(super) fn render_notice(&self) -> Option<impl IntoElement + use<>> {
+    pub(super) fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let notice = self.notice.clone()?;
-        Some(div().px_2().pb_2().text_xs().text_color(rgb(0x909090)).child(notice))
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x262626))
+                .child(div().flex_1().min_w_0().child(notice))
+                .child(icon_button("notice-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    cx.notify();
+                }))),
+        )
+    }
+
+    /// Signale à l'écran qu'une action a échoué ; le détail va aussi au journal.
+    pub(super) fn report(&mut self, what: &str, err: &anyhow::Error) {
+        eprintln!("{what} : {err:#}");
+        let text = format!("{what} a échoué : {err:#}");
+        if self.viewer.current().is_some() {
+            self.viewer.message = Some(text.clone());
+        }
+        self.notice = Some(text);
+    }
+
+    /// Dans la visionneuse : dernier message (échec, copie enregistrée…),
+    /// en haut de la photo. Le panneau de retouche l'affiche déjà lui-même.
+    pub(super) fn render_viewer_message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let message = self.viewer.message.clone().filter(|message| !self.viewer.editing && !message.ends_with('…'))?;
+        Some(
+            div().id("viewer-message").occlude().absolute().top(px(56.0)).left_0().right_0().flex().justify_center().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .max_w(px(720.0))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(0x000000d0))
+                    .child(div().min_w_0().child(message))
+                    .child(icon_button("message-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
+                        this.viewer.message = None;
+                        cx.notify();
+                    }))),
+            ),
+        )
     }
 
     /// Demande de confirmation, par-dessus tout le reste.
     pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let backdrop = |card: gpui::Stateful<gpui::Div>| {
+            div()
+                .id("confirm-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000a0))
+                .child(card)
+        };
+        if let Some(question) = self.render_question(cx) {
+            return Some(backdrop(question));
+        }
         let count = self.confirm_trash.as_ref()?.len();
         let card = div()
             .id("confirm-trash")
@@ -266,18 +418,7 @@ impl Gallery {
                             .on_click(cx.listener(|this, _, _, cx| this.trash_confirmed(cx))),
                     ),
             );
-        Some(
-            div()
-                .id("confirm-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x000000a0))
-                .child(card),
-        )
+        Some(backdrop(card))
     }
 }
 

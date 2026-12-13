@@ -134,7 +134,7 @@ impl Gallery {
         if let (Some(key), Some(kind)) = (&setting, kind)
             && let Err(err) = self.catalog.set_setting(key, kind.word())
         {
-            eprintln!("réglage de l'avatar : {err:#}");
+            self.report("L'enregistrement du réglage", &err);
         }
         let setting = |key: &str| self.catalog.setting(key).ok().flatten();
         let scene = setting(SCENE_SETTING).as_deref().and_then(Scene::from_word).unwrap_or(Scene::Figurine);
@@ -209,7 +209,7 @@ impl Gallery {
         };
         let saved = saved.and(self.catalog.set_setting(EFFECT_SETTING, effect.map_or("", Effect::word)));
         if let Err(err) = saved {
-            eprintln!("réglage de l'avatar : {err:#}");
+            self.report("L'enregistrement du réglage", &err);
         }
         let Some(model) = model else { return self.restyle_avatar(cx) };
         self.open_chooser(AVATAR, cx);

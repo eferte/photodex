@@ -18,6 +18,10 @@ impl Gallery {
         let closed = !viewer_open && self.viewer.has_focus(window, cx);
         if (lost && !viewer_open) || closed {
             self.grid_focus.focus(window, cx);
+        } else if lost {
+            // Le bouton qui avait le focus a disparu (diaporama lancé, fenêtre
+            // refermée) : sans cela, plus aucune touche ne répondrait.
+            self.viewer.focus_root(window, cx);
         }
         self.grid_cursor = self.grid_cursor.min(self.ids.len().saturating_sub(1));
         self.people_cursor = self.people_cursor.min(self.people.len().saturating_sub(1));
@@ -25,6 +29,12 @@ impl Gallery {
 
     /// Tab et Maj+Tab : élément suivant ou précédent, partout dans la fenêtre.
     pub(super) fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Échap referme les réglages, où que soit le focus.
+        if event.keystroke.key == "escape" && self.settings.is_some() {
+            self.toggle_settings(cx);
+            self.grid_focus.focus(window, cx);
+            return cx.stop_propagation();
+        }
         if event.keystroke.key != "tab" {
             return;
         }
@@ -124,7 +134,8 @@ impl Gallery {
                 return cx.stop_propagation();
             }
             "delete" | "backspace" => {
-                if let Some(person) = self.people.get(cursor) {
+                // Comme à la souris : seule la personne choisie peut être écartée.
+                if let Some(person) = self.people.get(cursor).filter(|person| self.selected == Some(person.id) || self.trash_view) {
                     self.trash_person(person.id, cx);
                 }
                 return cx.stop_propagation();

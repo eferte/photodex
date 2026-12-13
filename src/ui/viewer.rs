@@ -47,6 +47,9 @@ pub struct Viewer {
     pub(super) erased: Option<Arc<Picture>>,
     /// Traits de gomme déjà appliqués, dans l'ordre.
     pub(super) strokes: Vec<Stroke>,
+    /// Retouches telles qu'à la dernière copie enregistrée (réglages et
+    /// nombre de traits de gomme) : au-delà, il y a du travail à perdre.
+    pub(super) kept: (Adjustments, usize),
     /// Trait de gomme en cours de tracé.
     pub(super) stroke: Option<Stroke>,
     /// États de retouche précédents (pour annuler) et annulés (pour rétablir).
@@ -102,6 +105,7 @@ impl Viewer {
             source: None,
             erased: None,
             strokes: Vec::new(),
+            kept: (Adjustments::default(), 0),
             stroke: None,
             undone: Vec::new(),
             redone: Vec::new(),
@@ -210,6 +214,7 @@ impl Gallery {
         viewer.source = None;
         viewer.erased = None;
         viewer.strokes.clear();
+        viewer.kept = (Adjustments::default(), 0);
         viewer.stroke = None;
         viewer.undone.clear();
         viewer.redone.clear();
@@ -427,7 +432,7 @@ impl Gallery {
                         match (playing, last) {
                             // Dernière photo : le diaporama s'arrête dessus.
                             (true, true) => this.stop_slideshow(cx),
-                            (true, false) => this.step(1, cx),
+                            (true, false) => this.step_slide(cx),
                             (false, _) => {}
                         }
                         this.viewer.slideshow.is_some()
@@ -447,11 +452,29 @@ impl Gallery {
         cx.notify();
     }
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.viewer.current else { return };
         let Some(position) = self.ids.iter().position(|&id| id == current) else { return };
         if let Some(&next) = self.ids.get(position.wrapping_add_signed(delta)) {
+            self.leave_to(Some(next), window, cx);
+        }
+    }
+
+    /// Photo suivante du diaporama, où rien n'est retouché.
+    fn step_slide(&mut self, cx: &mut Context<Self>) {
+        let position = self.viewer.current.and_then(|current| self.ids.iter().position(|&id| id == current));
+        if let Some(&next) = position.and_then(|position| self.ids.get(position + 1)) {
             self.show(Some(next), cx);
+        }
+    }
+
+    /// Passe à la photo `next` (`None` : ferme la visionneuse), après accord
+    /// si des retouches non enregistrées seraient perdues.
+    pub(super) fn leave_to(&mut self, next: Option<MediaId>, window: &mut Window, cx: &mut Context<Self>) {
+        let viewer = &self.viewer;
+        match (viewer.adjustments, viewer.strokes.len()) != viewer.kept {
+            true => self.ask(super::selection::Confirm::LeaveEdits(next), window, cx),
+            false => self.show(next, cx),
         }
     }
 
@@ -500,14 +523,16 @@ impl Gallery {
             "escape" if self.viewer.cutout.is_some() => self.leave_cutout(cx),
             "escape" if self.viewer.avatar.is_some() => self.leave_avatar(cx),
             "escape" if self.viewer.slideshow.is_some() => self.stop_slideshow(cx),
-            "space" if self.viewer.slideshow.is_some() => self.toggle_slideshow(cx),
-            "escape" => self.show(None, cx),
+            // Sur un bouton, Espace l'active déjà : ne pas basculer deux fois.
+            "space" if self.viewer.slideshow.is_some() && self.viewer.focus.is_focused(window) => self.toggle_slideshow(cx),
+            "space" if self.viewer.slideshow.is_some() => {}
+            "escape" => self.leave_to(None, window, cx),
             "i" => self.toggle_info(cx),
             "f" => self.toggle_favourite(self.viewer.current().into_iter().collect(), cx),
-            "left" => self.step(-1, cx),
-            "right" => self.step(1, cx),
+            "left" => self.step(-1, window, cx),
+            "right" => self.step(1, window, cx),
             // Espace active le bouton atteint au clavier ; sinon, photo suivante.
-            "space" if self.viewer.focus.is_focused(window) => self.step(1, cx),
+            "space" if self.viewer.focus.is_focused(window) => self.step(1, window, cx),
             "+" | "=" => self.zoom(1.25, (0.0, 0.0), window, cx),
             "-" => self.zoom(0.8, (0.0, 0.0), window, cx),
             "0" => {
@@ -646,7 +671,7 @@ impl Gallery {
             KeyOutcome::Submitted => match naming {
                 Naming::Known(face) => {
                     if let Err(err) = self.catalog.name_face(face, &self.viewer.face_name.text) {
-                        eprintln!("nommage : {err:#}");
+                        self.report("L'enregistrement du nom", &err);
                     }
                     self.faces_changed(cx);
                 }
@@ -666,7 +691,7 @@ impl Gallery {
     fn detach_named_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Naming::Known(face)) = self.viewer.naming.take() {
             if let Err(err) = self.catalog.detach_face(face) {
-                eprintln!("retrait : {err:#}");
+                self.report("Le retrait", &err);
             }
             self.faces_changed(cx);
         }
@@ -696,7 +721,7 @@ impl Gallery {
                 cx.background_spawn(async move { library.tag_face(id, bounds, &name) }).await;
             this.update(cx, |this, cx| {
                 if let Err(err) = tagged {
-                    eprintln!("visage entouré : {err:#}");
+                    this.report("L'enregistrement du visage", &err);
                 }
                 this.faces_changed(cx);
                 cx.notify();
@@ -881,8 +906,8 @@ impl Gallery {
             .gap_1()
             .h(px(HEADER))
             .px_2()
-            .child(icon_button("previous", "chevron-left", "Photo précédente (flèche gauche)").on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))))
-            .child(icon_button("next", "chevron-right", "Photo suivante (flèche droite)").on_click(cx.listener(|this, _, _, cx| this.step(1, cx))))
+            .child(icon_button("previous", "chevron-left", "Photo précédente (flèche gauche)").on_click(cx.listener(|this, _, window, cx| this.step(-1, window, cx))))
+            .child(icon_button("next", "chevron-right", "Photo suivante (flèche droite)").on_click(cx.listener(|this, _, window, cx| this.step(1, window, cx))))
             .child(div().px_2().min_w_0().overflow_hidden().whitespace_nowrap().child(title))
             .child(div().text_color(rgb(0x909090)).child(counter))
             .child(div().flex_1())
@@ -980,7 +1005,7 @@ impl Gallery {
                 )),
             )
             .child(separator())
-            .child(icon_button("close", "x", "Fermer (Échap)").on_click(cx.listener(|this, _, _, cx| this.show(None, cx))));
+            .child(icon_button("close", "x", "Fermer (Échap)").on_click(cx.listener(|this, _, window, cx| this.leave_to(None, window, cx))));
 
         let sliding = self.viewer.slideshow.is_some();
         let picture = displayed.zip(frame).map(|((picture, _), (left, top, width, height))| {
@@ -1039,6 +1064,7 @@ impl Gallery {
             .children(draft)
             .children(stroke)
             .children(naming)
+            .children(self.render_viewer_message(cx))
             .children(self.render_parallax_bar(cx))
             .children(self.render_cutout_bar())
             .children(self.render_avatar_bar(cx))

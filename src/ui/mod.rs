@@ -95,6 +95,8 @@ pub struct Gallery {
     pick_anchor: Option<usize>,
     /// Photos dont la mise à la corbeille attend confirmation.
     confirm_trash: Option<Vec<MediaId>>,
+    /// Autre question posée avant un geste qui ferait perdre quelque chose.
+    confirm: Option<selection::Confirm>,
     /// Dernier message de la corbeille.
     notice: Option<String>,
     /// Tri en cours de la grille, et place de chaque photo dans les rafales.
@@ -177,6 +179,7 @@ impl Gallery {
             picked: HashSet::new(),
             pick_anchor: None,
             confirm_trash: None,
+            confirm: None,
             notice: None,
             scope: scope::Scope::All,
             marks: Default::default(),
@@ -265,7 +268,7 @@ impl Gallery {
         let columns = self.layout.0.saturating_add_signed(delta).clamp(1, MAX_COLUMNS);
         self.columns = Some(columns);
         if let Err(err) = self.catalog.set_setting(COLUMNS_SETTING, &columns.to_string()) {
-            eprintln!("réglage des colonnes : {err:#}");
+            self.report("L'enregistrement du réglage", &err);
         }
         cx.notify();
     }
@@ -306,7 +309,7 @@ impl Gallery {
                 this.searching = false;
                 match found {
                     Ok(results) => this.results = Some(results),
-                    Err(err) => eprintln!("recherche : {err:#}"),
+                    Err(err) => this.report("La recherche", &err),
                 }
                 this.reload(cx);
             })
@@ -505,7 +508,7 @@ impl Render for Gallery {
         root
             .child(self.render_toolbar(window, cx))
             .children(self.render_downloads(cx))
-            .children(self.render_notice())
+            .children(self.render_notice(cx))
             .children(self.render_people(window, cx))
             .children(self.render_name_bar(window, cx))
             .children(self.render_lookalikes(cx))

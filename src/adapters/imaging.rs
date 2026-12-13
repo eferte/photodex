@@ -44,6 +44,10 @@ pub fn working(path: &Path) -> Option<Rc<Working>> {
     Some(working)
 }
 
+/// Nombre de points au-delà duquel une image n'est pas décodée : le double
+/// des plus gros capteurs courants (100 millions de points).
+const MAX_POINTS: u64 = 200_000_000;
+
 /// Décodage JPEG directement en réduit (1/2, 1/4 ou 1/8), sans passer par la
 /// pleine définition. `None` pour les autres formats.
 fn decode_reduced(path: &Path) -> Option<Working> {
@@ -55,6 +59,9 @@ fn decode_reduced(path: &Path) -> Option<Working> {
     let mut decoder = jpeg_decoder::Decoder::new(file);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
+    if info.width as u64 * info.height as u64 > MAX_POINTS {
+        return None;
+    }
     let (width, height) = decoder.scale(WORK_SIDE, WORK_SIDE).ok()?;
     let pixels = decoder.decode().ok()?;
     let (width, height) = (width as u32, height as u32);
@@ -92,6 +99,12 @@ pub fn fit_within(width: u32, height: u32, max: u32) -> (u32, u32) {
 pub fn decode(path: &Path) -> Option<DynamicImage> {
     let mut decoder =
         ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    // Un fichier qui annonce une image démesurée ferait réserver des
+    // gigaoctets avant même d'être lu.
+    let (width, height) = decoder.dimensions();
+    if width as u64 * height as u64 > MAX_POINTS {
+        return None;
+    }
     let orientation = decoder.orientation().ok()?;
     let mut img = DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
