@@ -22,7 +22,7 @@ concurrency:
 jobs:
   mac:
     name: Mac (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       # La version de Rust est celle de rust-toolchain.toml.
