@@ -359,7 +359,7 @@ impl Gallery {
     /// Dans la visionneuse : dernier message (échec, copie enregistrée…),
     /// en haut de la photo. Le panneau de retouche l'affiche déjà lui-même.
     pub(super) fn render_viewer_message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let message = self.viewer.message.clone().filter(|message| !self.viewer.editing && !message.ends_with('…'))?;
+        let message = self.viewer.message.clone().filter(|message| !self.viewer.editing() && !message.ends_with('…'))?;
         Some(
             div().id("viewer-message").occlude().absolute().top(px(56.0)).left_0().right_0().flex().justify_center().child(
                 div()

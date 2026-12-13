@@ -40,6 +40,18 @@ enum Naming {
     Drawn([f32; 4]),
 }
 
+/// Ce que la visionneuse fait de la photo affichée. Les outils s'excluent :
+/// en ouvrir un referme celui qui était ouvert.
+pub(super) enum Mode {
+    /// La photo, telle quelle.
+    View,
+    /// Panneau de retouche ouvert.
+    Edit,
+    Parallax(super::parallax::Parallax),
+    Cutout(super::cutout::Cutout),
+    Avatar(super::avatar::Avatar),
+}
+
 pub struct Viewer {
     /// Média affiché ; `None` quand la visionneuse est fermée.
     current: Option<MediaId>,
@@ -69,11 +81,8 @@ pub struct Viewer {
     pub(super) picture: Option<Arc<RenderImage>>,
     /// Numéro du dernier rendu demandé, pour ignorer les rendus périmés.
     pub(super) render_id: u64,
-    /// Effet de parallaxe, quand il est actif.
-    pub(super) parallax: Option<super::parallax::Parallax>,
-    /// Détourage, quand il est actif.
-    pub(super) cutout: Option<super::cutout::Cutout>,
-    pub(super) avatar: Option<super::avatar::Avatar>,
+    /// Ce que la visionneuse fait de la photo : un seul outil à la fois.
+    pub(super) mode: Mode,
     /// Diaporama en cours : son numéro (pour arrêter le défilement précédent)
     /// et s'il défile ou s'il est en pause.
     slideshow: Option<(u64, bool)>,
@@ -93,7 +102,6 @@ pub struct Viewer {
     /// Coins du cadre en cours de tracé, en pixels de la zone d'affichage.
     draft: Option<((f32, f32), (f32, f32))>,
     face_name: TextInput,
-    pub(super) editing: bool,
     pub(super) adjustments: Adjustments,
     /// Dernier message de l'éditeur (copie enregistrée, erreur).
     pub(super) message: Option<String>,
@@ -101,6 +109,79 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub(super) fn editing(&self) -> bool {
+        matches!(self.mode, Mode::Edit)
+    }
+
+    /// Referme le panneau de retouche, s'il est ouvert.
+    pub(super) fn stop_editing(&mut self) {
+        if self.editing() {
+            self.mode = Mode::View;
+        }
+    }
+
+    pub(super) fn parallax(&self) -> Option<&super::parallax::Parallax> {
+        if let Mode::Parallax(parallax) = &self.mode { Some(parallax) } else { None }
+    }
+
+    pub(super) fn parallax_mut(&mut self) -> Option<&mut super::parallax::Parallax> {
+        if let Mode::Parallax(parallax) = &mut self.mode { Some(parallax) } else { None }
+    }
+
+    /// Quitte l'effet s'il est en cours, et le rend.
+    pub(super) fn take_parallax(&mut self) -> Option<super::parallax::Parallax> {
+        if !matches!(self.mode, Mode::Parallax(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.mode, Mode::View) {
+            Mode::Parallax(parallax) => Some(parallax),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cutout(&self) -> Option<&super::cutout::Cutout> {
+        if let Mode::Cutout(cutout) = &self.mode { Some(cutout) } else { None }
+    }
+
+    pub(super) fn cutout_mut(&mut self) -> Option<&mut super::cutout::Cutout> {
+        if let Mode::Cutout(cutout) = &mut self.mode { Some(cutout) } else { None }
+    }
+
+    /// Quitte l'effet s'il est en cours, et le rend.
+    pub(super) fn take_cutout(&mut self) -> Option<super::cutout::Cutout> {
+        if !matches!(self.mode, Mode::Cutout(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.mode, Mode::View) {
+            Mode::Cutout(cutout) => Some(cutout),
+            _ => None,
+        }
+    }
+
+    pub(super) fn avatar(&self) -> Option<&super::avatar::Avatar> {
+        if let Mode::Avatar(avatar) = &self.mode { Some(avatar) } else { None }
+    }
+
+    pub(super) fn avatar_mut(&mut self) -> Option<&mut super::avatar::Avatar> {
+        if let Mode::Avatar(avatar) = &mut self.mode { Some(avatar) } else { None }
+    }
+
+    /// Quitte l'effet s'il est en cours, et le rend.
+    pub(super) fn take_avatar(&mut self) -> Option<super::avatar::Avatar> {
+        if !matches!(self.mode, Mode::Avatar(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.mode, Mode::View) {
+            Mode::Avatar(avatar) => Some(avatar),
+            _ => None,
+        }
+    }
+
+    /// Vrai quand un effet (parallaxe, détourage, avatar) remplace la photo.
+    pub(super) fn in_effect(&self) -> bool {
+        matches!(self.mode, Mode::Parallax(_) | Mode::Cutout(_) | Mode::Avatar(_))
+    }
+
     pub fn new(cx: &mut App) -> Self {
         Self {
             current: None,
@@ -117,9 +198,7 @@ impl Viewer {
             slider: None,
             picture: None,
             render_id: 0,
-            parallax: None,
-            cutout: None,
-            avatar: None,
+            mode: Mode::View,
             slideshow: None,
             slideshows: 0,
             info: None,
@@ -132,7 +211,6 @@ impl Viewer {
             drawing: false,
             draft: None,
             face_name: TextInput::new(cx),
-            editing: false,
             adjustments: Adjustments::default(),
             message: None,
             focus: cx.focus_handle(),
@@ -221,10 +299,11 @@ impl Gallery {
         viewer.earlier.clear();
         viewer.later.clear();
         viewer.erasing = false;
-        viewer.parallax = None;
-        viewer.cutout = None;
-        viewer.avatar = None;
-        viewer.render_id += 1;
+        // Le panneau de retouche reste ouvert d'une photo à l'autre ; un effet, non.
+        if !viewer.editing() {
+            viewer.mode = Mode::View;
+        }
+                                viewer.render_id += 1;
         viewer.adjustments = Adjustments::default();
         viewer.message = None;
         viewer.naming = None;
@@ -291,9 +370,9 @@ impl Gallery {
     fn busy(&self) -> Option<(String, Option<f32>)> {
         let viewer = &self.viewer;
         let note = [
-            viewer.cutout.as_ref().and_then(|cutout| cutout.note()),
-            viewer.avatar.as_ref().and_then(|avatar| avatar.note()),
-            viewer.parallax.as_ref().and_then(|parallax| parallax.note()),
+            viewer.cutout().and_then(|cutout| cutout.note()),
+            viewer.avatar().and_then(|avatar| avatar.note()),
+            viewer.parallax().and_then(|parallax| parallax.note()),
             viewer.message.as_deref(),
         ]
         .into_iter()
@@ -381,7 +460,7 @@ impl Gallery {
     fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.viewer.info = match (self.viewer.info.take(), self.viewer.current) {
             (None, Some(id)) => {
-                self.viewer.editing = false;
+                self.viewer.stop_editing();
                 Some((id, Vec::new()))
             }
             _ => None,
@@ -429,7 +508,7 @@ impl Gallery {
         self.leave_parallax(cx);
         self.leave_cutout(cx);
         self.leave_avatar(cx);
-        self.viewer.editing = false;
+        self.viewer.stop_editing();
         self.viewer.info = None;
         self.viewer.slideshows += 1;
         let run = self.viewer.slideshows;
@@ -502,7 +581,7 @@ impl Gallery {
     /// Dimensions de la zone d'affichage de l'image.
     fn stage(&self, window: &Window) -> (f32, f32) {
         let viewport = window.viewport_size();
-        let panel = if self.viewer.editing || self.viewer.info.is_some() { PANEL } else { 0.0 };
+        let panel = if self.viewer.editing() || self.viewer.info.is_some() { PANEL } else { 0.0 };
         ((f32::from(viewport.width) - panel).max(1.0), (f32::from(viewport.height) - HEADER).max(1.0))
     }
 
@@ -528,13 +607,13 @@ impl Gallery {
         }
         if (modifiers.platform || modifiers.control) && event.keystroke.key == "z" {
             // Pendant l'effet de parallaxe, il n'y a pas de retouche à annuler.
-            let effect = self.viewer.parallax.is_some() || self.viewer.cutout.is_some() || self.viewer.avatar.is_some();
+            let effect = self.viewer.in_effect();
             return if !effect { self.undo(modifiers.shift, cx) };
         }
         match event.keystroke.key.as_str() {
-            "escape" if self.viewer.parallax.is_some() => self.leave_parallax(cx),
-            "escape" if self.viewer.cutout.is_some() => self.leave_cutout(cx),
-            "escape" if self.viewer.avatar.is_some() => self.leave_avatar(cx),
+            "escape" if self.viewer.parallax().is_some() => self.leave_parallax(cx),
+            "escape" if self.viewer.cutout().is_some() => self.leave_cutout(cx),
+            "escape" if self.viewer.avatar().is_some() => self.leave_avatar(cx),
             "escape" if self.viewer.slideshow.is_some() => self.stop_slideshow(cx),
             // Sur un bouton, Espace l'active déjà : ne pas basculer deux fois.
             "space" if self.viewer.slideshow.is_some() && self.viewer.focus.is_focused(window) => self.toggle_slideshow(cx),
@@ -600,13 +679,13 @@ impl Gallery {
     }
 
     fn on_viewer_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.cutout.is_some() {
+        if self.viewer.cutout().is_some() {
             if let Some(point) = self.image_point(event.position, window) {
                 self.press_cutout(point, event.modifiers.alt, cx);
             }
             return;
         }
-        if self.viewer.editing && self.viewer.erasing {
+        if self.viewer.editing() && self.viewer.erasing {
             if !self.viewer.adjustments.keeps_geometry() {
                 self.viewer.message = Some("Passez la gomme avant de tourner l'image.".into());
             } else if let Some(point) = self.image_point(event.position, window) {
@@ -627,7 +706,7 @@ impl Gallery {
     fn on_viewer_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer.drag_from = None;
         if let Some(stroke) = self.viewer.stroke.take() {
-            if self.viewer.cutout.is_some() {
+            if self.viewer.cutout().is_some() {
                 return self.paint_cutout(stroke, cx);
             }
             return self.apply_strokes(Some(stroke), cx);
@@ -649,7 +728,7 @@ impl Gallery {
     }
 
     fn on_viewer_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.parallax.is_some() {
+        if self.viewer.parallax().is_some() {
             if let Some(point) = self.image_point(event.position, window) {
                 self.aim_parallax(point, cx);
             }
@@ -664,7 +743,7 @@ impl Gallery {
             }
             return;
         }
-        if self.viewer.cutout.is_some() {
+        if self.viewer.cutout().is_some() {
             return;
         }
         if let Some((_, to)) = &mut self.viewer.draft {
@@ -765,7 +844,7 @@ impl Gallery {
         let (left, top, width, height) = frame;
         let radius = stroke.radius * width;
         // Vert quand le trait garde (pinceau du détourage), rouge quand il efface.
-        let keeps = self.viewer.cutout.as_ref().is_some_and(|cutout| cutout.keeps());
+        let keeps = self.viewer.cutout().is_some_and(|cutout| cutout.keeps());
         let colour = if keeps { 0x4dff7a66 } else { 0xff4d4d66 };
         stroke
             .points
@@ -808,7 +887,7 @@ impl Gallery {
 
     fn render_faces(&self, frame: (f32, f32, f32, f32), cx: &mut Context<Self>) -> Vec<Stateful<gpui::Div>> {
         let viewer = &self.viewer;
-        if !viewer.show_faces || viewer.editing || !viewer.adjustments.keeps_geometry() {
+        if !viewer.show_faces || viewer.editing() || !viewer.adjustments.keeps_geometry() {
             return Vec::new();
         }
         let (left, top, width, height) = frame;
@@ -878,7 +957,7 @@ impl Gallery {
         let frame = displayed.as_ref().map(|(_, image)| self.viewer.frame(*image, stage));
         // Pendant l'effet de parallaxe l'image bouge : les cadres ne tomberaient plus juste.
         let faces = frame
-            .filter(|_| self.viewer.parallax.is_none() && self.viewer.cutout.is_none() && self.viewer.avatar.is_none())
+            .filter(|_| !self.viewer.in_effect())
             .map(|frame| self.render_faces(frame, cx))
             .unwrap_or_default();
         let draft = frame.and_then(|frame| self.render_draft(frame));
@@ -976,32 +1055,32 @@ impl Gallery {
                     this.leave_avatar(cx);
                     this.viewer.drawing = !this.viewer.drawing;
                     this.viewer.show_faces = true;
-                    this.viewer.editing = false;
+                    this.viewer.stop_editing();
                     cx.notify();
                 }),
             ))
             .child(separator())
             .child(
                 icon_button("parallax", "layers", "Parallaxe : effet de relief")
-                    .when(self.viewer.parallax.is_some(), active)
+                    .when(self.viewer.parallax().is_some(), active)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_parallax(cx))),
             )
             .child(
                 icon_button("cutout", "scissors", "Détourer une personne ou un objet")
-                    .when(self.viewer.cutout.is_some(), active)
+                    .when(self.viewer.cutout().is_some(), active)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_cutout(cx))),
             )
             .child(
                 icon_button("avatar", "smile", "Avatar : portrait redessiné")
-                    .when(self.viewer.avatar.is_some(), active)
+                    .when(self.viewer.avatar().is_some(), active)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_avatar(cx))),
             )
-            .child(icon_button("edit", "sliders-horizontal", "Retoucher").when(self.viewer.editing, active).on_click(
+            .child(icon_button("edit", "sliders-horizontal", "Retoucher").when(self.viewer.editing(), active).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.leave_parallax(cx);
                     this.leave_cutout(cx);
                     this.leave_avatar(cx);
-                    this.viewer.editing = !this.viewer.editing;
+                    this.viewer.mode = if this.viewer.editing() { Mode::View } else { Mode::Edit };
                     this.viewer.info = None;
                     this.viewer.drawing = false;
                     this.viewer.reset_view();
@@ -1090,7 +1169,7 @@ impl Gallery {
             .overflow_hidden()
             .on_scroll(cx.listener(Self::on_viewer_scroll))
             .on_pinch(cx.listener(Self::on_viewer_pinch))
-            .when(self.viewer.drawing || self.viewer.cutout.is_some() || (self.viewer.editing && self.viewer.erasing), |stage| {
+            .when(self.viewer.drawing || self.viewer.cutout().is_some() || (self.viewer.editing() && self.viewer.erasing), |stage| {
                 stage.cursor_crosshair()
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_viewer_press))
@@ -1129,7 +1208,7 @@ impl Gallery {
                         .flex_1()
                         .min_h_0()
                         .child(stage)
-                        .children(self.viewer.editing.then(|| self.render_editor(cx)).map(|editor| super::scroll::barred(editor, &self.editor_scroll)))
+                        .children(self.viewer.editing().then(|| self.render_editor(cx)).map(|editor| super::scroll::barred(editor, &self.editor_scroll)))
                         .children(self.render_info()),
                 ),
         )

@@ -3,6 +3,7 @@
 //! on l'enregistre sur fond transparent.
 
 use super::Gallery;
+use super::viewer::Mode;
 use super::icons::{ACTIVE, icon_button};
 use super::viewer::to_render_image;
 use crate::domain::Picture;
@@ -78,7 +79,7 @@ impl Cutout {
 
 impl Gallery {
     pub(super) fn toggle_cutout(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.cutout.is_some() {
+        if self.viewer.cutout().is_some() {
             return self.leave_cutout(cx);
         }
         let viewer = &mut self.viewer;
@@ -90,11 +91,10 @@ impl Gallery {
         self.leave_avatar(cx);
         let viewer = &mut self.viewer;
         let adjustments = viewer.adjustments;
-        viewer.editing = false;
         viewer.reset_view();
         viewer.render_id += 1;
         let render_id = viewer.render_id;
-        viewer.cutout = Some(Cutout {
+        viewer.mode = Mode::Cutout(Cutout {
             base: None,
             mask: None,
             history: Vec::new(),
@@ -108,7 +108,7 @@ impl Gallery {
             this.update(cx, |this, cx| {
                 if this.viewer.current() == Some(id)
                     && this.viewer.render_id == render_id
-                    && let Some(cutout) = &mut this.viewer.cutout
+                    && let Some(cutout) = this.viewer.cutout_mut()
                 {
                     cutout.base = Some(base);
                     cx.notify();
@@ -121,7 +121,7 @@ impl Gallery {
 
     /// Revient à la photo entière.
     pub(super) fn leave_cutout(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.cutout.take().is_some() {
+        if self.viewer.take_cutout().is_some() {
             self.viewer.stroke = None;
             self.rerender(cx);
             cx.notify();
@@ -149,7 +149,7 @@ impl Gallery {
 
     /// Affine les bords de la sélection : cheveux, contours flous.
     fn refine_cutout(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.cutout.as_ref().is_none_or(|cutout| cutout.mask.is_none()) || !self.model_ready(PICK, cx) {
+        if self.viewer.cutout().is_none_or(|cutout| cutout.mask.is_none()) || !self.model_ready(PICK, cx) {
             return;
         }
         let library = self.library.clone();
@@ -160,7 +160,7 @@ impl Gallery {
 
     /// Bouton de la souris enfoncé au point `(x, y)` de la photo.
     pub(super) fn press_cutout(&mut self, point: (f32, f32), alt: bool, cx: &mut Context<Self>) {
-        let Some(cutout) = self.viewer.cutout.as_ref().filter(|cutout| !cutout.busy) else { return };
+        let Some(cutout) = self.viewer.cutout().filter(|cutout| !cutout.busy) else { return };
         match cutout.tool {
             // Option enfoncée : le clic fait l'inverse de l'outil.
             Tool::Add => self.click_cutout(point, !alt, cx),
@@ -178,7 +178,7 @@ impl Gallery {
         if !self.model_ready(PICK, cx) {
             return;
         }
-        let Some(cutout) = &mut self.viewer.cutout else { return };
+        let Some(cutout) = self.viewer.cutout_mut() else { return };
         if !keep && cutout.mask.is_none() {
             cutout.note = Some("Il n'y a encore rien à retirer : ajoutez d'abord un objet.".into());
             return cx.notify();
@@ -197,7 +197,7 @@ impl Gallery {
 
     /// Fin d'un trait de pinceau ou de gomme : il s'ajoute à la sélection ou s'en retire.
     pub(super) fn paint_cutout(&mut self, stroke: Stroke, cx: &mut Context<Self>) {
-        let Some(cutout) = &mut self.viewer.cutout else { return };
+        let Some(cutout) = self.viewer.cutout_mut() else { return };
         let Some(base) = &cutout.base else { return };
         let keep = cutout.keeps();
         let blank = || Mask::blank(PAINTED_WIDTH, PAINTED_WIDTH * base.height / base.width.max(1));
@@ -207,7 +207,7 @@ impl Gallery {
 
     /// Change de sélection en mémorisant la précédente, et la montre.
     fn set_mask(&mut self, mask: Option<Arc<Mask>>, cx: &mut Context<Self>) {
-        let Some(cutout) = &mut self.viewer.cutout else { return };
+        let Some(cutout) = self.viewer.cutout_mut() else { return };
         cutout.history.push(cutout.mask.take());
         cutout.mask = mask;
         cutout.note = None;
@@ -216,7 +216,7 @@ impl Gallery {
 
     /// Revient à la sélection précédente.
     fn undo_cutout(&mut self, cx: &mut Context<Self>) {
-        let Some(cutout) = self.viewer.cutout.as_mut().filter(|cutout| !cutout.busy) else { return };
+        let Some(cutout) = self.viewer.cutout_mut().filter(|cutout| !cutout.busy) else { return };
         let Some(previous) = cutout.history.pop() else { return };
         cutout.mask = previous;
         cutout.note = None;
@@ -226,13 +226,13 @@ impl Gallery {
     /// Affiche la sélection courante sur damier, ou la photo entière s'il n'y en a pas.
     fn show_mask(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        let Some(cutout) = &self.viewer.cutout else { return };
+        let Some(cutout) = self.viewer.cutout() else { return };
         let (Some(base), Some(mask)) = (cutout.base.clone(), cutout.mask.clone()) else {
             // Le rendu de la photo entière ne doit pas être pris pour un rendu
             // de retouche ordinaire : on garde le détourage ouvert.
-            let kept = self.viewer.cutout.take();
+            let kept = self.viewer.take_cutout();
             self.rerender(cx);
-            self.viewer.cutout = kept;
+            self.viewer.mode = kept.map_or(Mode::View, Mode::Cutout);
             return;
         };
         self.viewer.render_id += 1;
@@ -240,7 +240,7 @@ impl Gallery {
         cx.spawn(async move |this, cx| {
             let shown = cx.background_spawn(async move { to_render_image(preview(&base, &mask)) }).await;
             this.update(cx, |this, cx| {
-                if this.viewer.render_id != render_id || this.viewer.cutout.is_none() {
+                if this.viewer.render_id != render_id || this.viewer.cutout().is_none() {
                     return cx.drop_image(shown, None);
                 }
                 if let Some(previous) = this.viewer.picture.replace(shown) {
@@ -262,7 +262,7 @@ impl Gallery {
         select: impl FnOnce(&Picture, Option<&Mask>) -> Result<Mask> + Send + 'static,
     ) {
         let Some(id) = self.viewer.current() else { return };
-        let Some(cutout) = self.viewer.cutout.as_mut().filter(|cutout| !cutout.busy) else { return };
+        let Some(cutout) = self.viewer.cutout_mut().filter(|cutout| !cutout.busy) else { return };
         let Some(base) = cutout.base.clone() else { return };
         let current = cutout.mask.clone();
         cutout.busy = true;
@@ -275,7 +275,7 @@ impl Gallery {
                 if this.viewer.current() != Some(id) {
                     return;
                 }
-                let Some(cutout) = &mut this.viewer.cutout else { return };
+                let Some(cutout) = this.viewer.cutout_mut() else { return };
                 cutout.busy = false;
                 match computed {
                     Ok(mask) if mask.coverage() < 0.0005 => {
@@ -297,7 +297,7 @@ impl Gallery {
     /// Enregistre la sélection en PNG à fond transparent, à côté de la photo.
     fn export_cutout(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.viewer.current() else { return };
-        let Some(cutout) = self.viewer.cutout.as_mut().filter(|cutout| !cutout.busy) else { return };
+        let Some(cutout) = self.viewer.cutout_mut().filter(|cutout| !cutout.busy) else { return };
         let (Some(base), Some(mask)) = (cutout.base.clone(), cutout.mask.clone()) else { return };
         cutout.busy = true;
         cutout.note = Some("Enregistrement…".into());
@@ -314,7 +314,7 @@ impl Gallery {
                     }
                     Err(err) => super::words::said(&err),
                 };
-                if let Some(cutout) = &mut this.viewer.cutout {
+                if let Some(cutout) = this.viewer.cutout_mut() {
                     cutout.busy = false;
                     cutout.note = Some(note);
                 }
@@ -326,7 +326,7 @@ impl Gallery {
     }
 
     fn pick_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if let Some(cutout) = &mut self.viewer.cutout {
+        if let Some(cutout) = self.viewer.cutout_mut() {
             cutout.tool = tool;
             cutout.note = None;
             cx.notify();
@@ -341,7 +341,7 @@ impl Gallery {
 
     /// Palette d'outils, à gauche de la photo.
     pub(super) fn render_cutout_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let cutout = self.viewer.cutout.as_ref()?;
+        let cutout = self.viewer.cutout()?;
         let tool = |id: &'static str, icon: &'static str, label: &'static str, tool: Tool, cx: &mut Context<Self>| {
             icon_button(id, icon, label)
                 .when(cutout.tool == tool, |button| button.bg(rgb(ACTIVE)))
@@ -402,7 +402,7 @@ impl Gallery {
                     icon_button("cutout-reset", "rotate-ccw", "Tout désélectionner")
                         .when(!selected, |button| button.opacity(0.35))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if this.viewer.cutout.as_ref().is_some_and(|cutout| cutout.mask.is_some()) {
+                            if this.viewer.cutout().is_some_and(|cutout| cutout.mask.is_some()) {
                                 this.set_mask(None, cx);
                             }
                         })),
@@ -419,7 +419,7 @@ impl Gallery {
 
     /// Bandeau en bas de la photo : la consigne de l'outil, ou le dernier message.
     pub(super) fn render_cutout_bar(&self) -> Option<impl IntoElement + use<>> {
-        let cutout = self.viewer.cutout.as_ref()?;
+        let cutout = self.viewer.cutout()?;
         let text = cutout.note.clone().unwrap_or_else(|| cutout.tool.hint().to_string());
         Some(div().absolute().bottom_0().left_0().right_0().px_3().py_2().bg(rgba(0x000000c0)).child(text))
     }

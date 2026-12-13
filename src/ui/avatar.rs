@@ -2,6 +2,7 @@
 //! style choisi, à enregistrer à côté de l'original.
 
 use super::Gallery;
+use super::viewer::Mode;
 use super::editor::chip;
 use super::icons::icon_button;
 use super::viewer::to_render_image;
@@ -57,7 +58,7 @@ impl Avatar {
 
 impl Gallery {
     pub(super) fn toggle_avatar(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.avatar.is_some() {
+        if self.viewer.avatar().is_some() {
             return self.leave_avatar(cx);
         }
         self.leave_parallax(cx);
@@ -75,9 +76,8 @@ impl Gallery {
             // Qui est-ce ? Ce qui a déjà été dit pour cette personne est repris.
             let name = faces.get(who).and_then(|face| face.name.as_deref());
             let kind = name.and_then(|name| setting(&kind_setting(name))).as_deref().and_then(Kind::from_word);
-            self.viewer.editing = false;
-            self.viewer.avatar =
-                Some(Avatar { picture: None, attempt: 0, faces, who, kind, tied: false, scene, effect, note: None });
+            self.viewer.mode =
+                Mode::Avatar(Avatar { picture: None, attempt: 0, faces, who, kind, tied: false, scene, effect, note: None });
             return cx.notify();
         }
         self.start_avatar(None, 0, None, false, cx);
@@ -85,7 +85,7 @@ impl Gallery {
 
     /// Le style vient de changer : redessine la même personne.
     pub(super) fn restyle_avatar(&mut self, cx: &mut Context<Self>) {
-        let avatar = self.viewer.avatar.as_ref();
+        let avatar = self.viewer.avatar();
         let (who, kind, tied) = avatar.map_or((None, None, false), |avatar| (Some(avatar.who), avatar.kind, avatar.tied));
         self.leave_parallax(cx);
         self.leave_cutout(cx);
@@ -94,7 +94,7 @@ impl Gallery {
 
     /// Revient à la photo.
     pub(super) fn leave_avatar(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.avatar.take().is_some() {
+        if self.viewer.take_avatar().is_some() {
             self.rerender(cx);
             cx.notify();
         }
@@ -148,7 +148,6 @@ impl Gallery {
             return;
         };
         let adjustments = viewer.adjustments;
-        viewer.editing = false;
         viewer.reset_view();
         // Annule un rendu de retouche encore en route : il écraserait l'avatar.
         viewer.render_id += 1;
@@ -157,7 +156,7 @@ impl Gallery {
             Some(name) => format!("Dessin de l'avatar de {name}…"),
             None => "Dessin de l'avatar…".to_string(),
         };
-        viewer.avatar = Some(Avatar { picture: None, attempt, faces, who, kind, tied, scene, effect, note: Some(note) });
+        viewer.mode = Mode::Avatar(Avatar { picture: None, attempt, faces, who, kind, tied, scene, effect, note: Some(note) });
         cx.notify();
         let library = self.library.clone();
         cx.spawn(async move |this, cx| {
@@ -175,7 +174,7 @@ impl Gallery {
                 .await;
             this.update(cx, |this, cx| {
                 let current = this.viewer.current() == Some(id) && this.viewer.render_id == render_id;
-                let avatar = this.viewer.avatar.as_mut().filter(|_| current);
+                let avatar = this.viewer.avatar_mut().filter(|_| current);
                 match (drawn, avatar) {
                     (Ok((picture, shown, drawn)), Some(avatar)) => {
                         avatar.picture = Some(picture);
@@ -223,7 +222,7 @@ impl Gallery {
     /// Précise qui est sur la photo et si ses cheveux sont attachés. Avant le
     /// premier dessin, le choix est seulement retenu ; après, il redessine.
     fn describe_avatar(&mut self, kind: Option<Kind>, tied: bool, cx: &mut Context<Self>) {
-        let Some(avatar) = &mut self.viewer.avatar else { return };
+        let Some(avatar) = self.viewer.avatar_mut() else { return };
         // Un dessin peint par l'IA est affiché ou en route : on le refait.
         // Sinon (rien de lancé, ou style qui ne tient pas compte de la
         // personne), le choix attend le prochain dessin peint.
@@ -246,7 +245,7 @@ impl Gallery {
     /// Enregistre l'avatar en PNG, à côté de la photo.
     fn export_avatar(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.viewer.current() else { return };
-        let Some(avatar) = &mut self.viewer.avatar else { return };
+        let Some(avatar) = self.viewer.avatar_mut() else { return };
         let Some(picture) = avatar.picture.clone() else { return };
         avatar.note = Some("Enregistrement…".into());
         cx.notify();
@@ -262,7 +261,7 @@ impl Gallery {
                     }
                     Err(err) => super::words::said(&err),
                 };
-                if let Some(avatar) = &mut this.viewer.avatar {
+                if let Some(avatar) = this.viewer.avatar_mut() {
                     avatar.note = Some(note);
                 }
                 cx.notify();
@@ -274,7 +273,7 @@ impl Gallery {
 
     /// Bandeau en bas de l'avatar : style en cours, autre style, autre essai, enregistrer.
     pub(super) fn render_avatar_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let avatar = self.viewer.avatar.as_ref()?;
+        let avatar = self.viewer.avatar()?;
         let chosen = self.library.chosen_pack(AVATAR).map(|pack| pack.id);
         let models = self.avatar_models();
         let painter = models.iter().find(|(.., painted)| *painted).map(|(id, ..)| *id);

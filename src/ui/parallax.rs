@@ -1,6 +1,7 @@
 //! Effet de parallaxe dans la visionneuse.
 
 use super::Gallery;
+use super::viewer::Mode;
 use super::icons::icon_button;
 use super::viewer::to_render_image;
 use crate::domain::Picture;
@@ -36,7 +37,7 @@ impl Parallax {
 
 impl Gallery {
     pub(super) fn toggle_parallax(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.parallax.is_some() {
+        if self.viewer.parallax().is_some() {
             return self.leave_parallax(cx);
         }
         self.leave_cutout(cx);
@@ -51,7 +52,7 @@ impl Gallery {
 
     /// Revient à la photo fixe.
     pub(super) fn leave_parallax(&mut self, cx: &mut Context<Self>) {
-        if self.viewer.parallax.take().is_some() {
+        if self.viewer.take_parallax().is_some() {
             self.rerender(cx);
             cx.notify();
         }
@@ -65,12 +66,11 @@ impl Gallery {
             return;
         };
         let adjustments = viewer.adjustments;
-        viewer.editing = false;
         viewer.reset_view();
         // Annule un rendu de retouche encore en route : il écraserait l'effet.
         viewer.render_id += 1;
         let render_id = viewer.render_id;
-        viewer.parallax = Some(Parallax {
+        viewer.mode = Mode::Parallax(Parallax {
             scene: None,
             wanted: (0.0, 0.0),
             rendering: false,
@@ -89,7 +89,7 @@ impl Gallery {
                 if this.viewer.current() != Some(id) || this.viewer.render_id != render_id {
                     return;
                 }
-                let Some(parallax) = &mut this.viewer.parallax else { return };
+                let Some(parallax) = this.viewer.parallax_mut() else { return };
                 match computed {
                     Ok(scene) => {
                         parallax.scene = Some(scene);
@@ -107,7 +107,7 @@ impl Gallery {
 
     /// La souris est au point `(x, y)` de la photo (en fractions) : le point de vue suit.
     pub(super) fn aim_parallax(&mut self, point: (f32, f32), cx: &mut Context<Self>) {
-        let Some(parallax) = &mut self.viewer.parallax else { return };
+        let Some(parallax) = self.viewer.parallax_mut() else { return };
         parallax.wanted = ((point.0 - 0.5) * 2.0, (point.1 - 0.5) * 2.0);
         self.render_parallax(cx);
     }
@@ -116,7 +116,7 @@ impl Gallery {
     /// dernière demande l'emporte.
     fn render_parallax(&mut self, cx: &mut Context<Self>) {
         let render_id = self.viewer.render_id;
-        let Some(parallax) = &mut self.viewer.parallax else { return };
+        let Some(parallax) = self.viewer.parallax_mut() else { return };
         let Some((picture, depth)) = parallax.scene.clone() else { return };
         if parallax.rendering {
             return;
@@ -131,7 +131,7 @@ impl Gallery {
                 .await;
             this.update(cx, |this, cx| {
                 let current = this.viewer.render_id == render_id;
-                let Some(parallax) = this.viewer.parallax.as_mut().filter(|_| current) else {
+                let Some(parallax) = this.viewer.parallax_mut().filter(|_| current) else {
                     // L'effet a été quitté entre-temps : cette vue ne sert plus.
                     return cx.drop_image(view, None);
                 };
@@ -153,7 +153,7 @@ impl Gallery {
     /// Enregistre l'effet en page HTML autonome, à côté de la photo.
     fn export_parallax(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.viewer.current() else { return };
-        let Some(parallax) = &mut self.viewer.parallax else { return };
+        let Some(parallax) = self.viewer.parallax_mut() else { return };
         let Some((picture, depth)) = parallax.scene.clone() else { return };
         parallax.note = Some("Enregistrement…".into());
         cx.notify();
@@ -171,7 +171,7 @@ impl Gallery {
                     }
                     Err(err) => super::words::said(&err),
                 };
-                if let Some(parallax) = &mut this.viewer.parallax {
+                if let Some(parallax) = this.viewer.parallax_mut() {
                     parallax.note = Some(note);
                 }
                 cx.notify();
@@ -183,7 +183,7 @@ impl Gallery {
 
     /// Bandeau en bas de la photo pendant l'effet : consigne et actions.
     pub(super) fn render_parallax_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let parallax = self.viewer.parallax.as_ref()?;
+        let parallax = self.viewer.parallax()?;
         let hint = "Bougez la souris sur la photo pour changer de point de vue.".to_string();
         let model = self.library.chosen_pack(DEPTH).map(|pack| pack.title).unwrap_or_default();
         Some(
