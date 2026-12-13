@@ -1,0 +1,354 @@
+//! Ce que la grille montre : toutes les photos, ou un tri particulier
+//! (rafales de photos presque identiques, photos ratées).
+
+use super::Gallery;
+use super::icons::{ACTIVE, icon, icon_button};
+use super::text_input::KeyOutcome;
+use crate::domain::{AlbumId, MediaId};
+use gpui::{Context, KeyDownEvent, Stateful, Window, div, prelude::*, px, rgb};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Scope {
+    #[default]
+    All,
+    /// Rafales : la meilleure photo de chacune en tête.
+    Bursts,
+    /// Photos floues, noires ou brûlées, les pires d'abord.
+    Failed,
+    Favourites,
+    Album(AlbumId),
+    /// Événement, désigné par l'instant de sa première photo.
+    Event(i64),
+    /// Photos qui ressemblent à celle-ci.
+    Similar(MediaId),
+}
+
+/// Place d'une photo dans sa rafale.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    /// La plus nette de sa rafale : celle qu'on propose de garder.
+    pub best: bool,
+    /// Une rafale sur deux, pour les distinguer à l'œil.
+    pub odd: bool,
+}
+
+impl Gallery {
+    /// Passe la grille sur `scope` ; le redemander revient à toutes les photos.
+    pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        let scope = if self.scope == scope { Scope::All } else { scope };
+        self.scope = scope;
+        self.marks.clear();
+        self.search.text.clear();
+        self.clear_picks(cx);
+        self.search_id += 1;
+        self.results = None;
+        self.searching = scope != Scope::All;
+        self.grid_cursor = 0;
+        if !matches!(scope, Scope::Bursts | Scope::Failed | Scope::Similar(_)) {
+            // Favoris et albums se lisent d'un trait dans le catalogue.
+            self.searching = false;
+            return self.reload(cx);
+        }
+        cx.notify();
+        let (library, search_id) = (self.library.clone(), self.search_id);
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    anyhow::Ok(match scope {
+                        Scope::Bursts => library.bursts()?,
+                        Scope::Similar(id) => vec![library.similar(id)?],
+                        _ => vec![library.failed_shots()?],
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.search_id != search_id {
+                    return;
+                }
+                this.searching = false;
+                match found {
+                    Ok(groups) => {
+                        if scope == Scope::Bursts {
+                            this.marks = marks(&groups);
+                        }
+                        this.results = Some(groups.concat());
+                    }
+                    Err(err) => this.notice = Some(format!("{err:#}")),
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Photos du tri en cours, quand il se lit directement dans le catalogue.
+    pub(super) fn scoped(&self) -> Option<Vec<MediaId>> {
+        match self.scope {
+            Scope::Favourites => self.catalog.favourites().ok(),
+            Scope::Album(album) => self.catalog.album_media(album).ok(),
+            Scope::Event(key) => self.event(key).map(|event| event.ids.iter().rev().copied().collect()),
+            _ => None,
+        }
+    }
+
+    /// Photos visées par une commande : celles cochées, sinon celle sous le curseur.
+    fn aimed(&self) -> Vec<MediaId> {
+        match self.picked.is_empty() {
+            true => self.ids.get(self.grid_cursor).copied().into_iter().collect(),
+            false => self.picked.iter().copied().collect(),
+        }
+    }
+
+    /// Met en favori les photos `ids`, ou les en retire si elles le sont toutes.
+    pub(super) fn toggle_favourite(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
+        let all = !ids.is_empty() && ids.iter().all(|id| self.favourites.contains(id));
+        if let Err(err) = self.catalog.set_favourite(&ids, !all) {
+            self.notice = Some(format!("{err:#}"));
+        }
+        self.reload(cx);
+    }
+
+    pub(super) fn toggle_favourite_aimed(&mut self, cx: &mut Context<Self>) {
+        self.toggle_favourite(self.aimed(), cx);
+    }
+
+    /// Clic sur un album : y range les photos cochées, sinon le montre.
+    fn click_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
+        if self.picked.is_empty() || self.scope == Scope::Album(album) {
+            return self.set_scope(Scope::Album(album), cx);
+        }
+        let ids: Vec<MediaId> = self.picked.iter().copied().collect();
+        let name = self.albums.iter().find(|known| known.id == album).map(|album| album.name.clone()).unwrap_or_default();
+        self.notice = Some(match self.catalog.set_in_album(album, &ids, true) {
+            Ok(()) => format!("{} photo(s) rangée(s) dans l'album « {name} ».", ids.len()),
+            Err(err) => format!("{err:#}"),
+        });
+        self.clear_picks(cx);
+        self.reload(cx);
+    }
+
+    fn on_album_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match self.album_name.on_key(event, cx) {
+            KeyOutcome::Submitted => {
+                let ids: Vec<MediaId> = self.picked.iter().copied().collect();
+                let created = self.catalog.create_album(&self.album_name.text);
+                match created.and_then(|album| self.catalog.set_in_album(album, &ids, true).map(|()| album)) {
+                    Ok(album) => {
+                        self.naming_album = false;
+                        self.album_name.text.clear();
+                        self.scope = Scope::All;
+                        self.set_scope(Scope::Album(album), cx);
+                        self.grid_focus.focus(window, cx);
+                    }
+                    Err(err) => self.notice = Some(format!("{err:#}")),
+                }
+            }
+            KeyOutcome::Cancelled => {
+                self.naming_album = false;
+                self.grid_focus.focus(window, cx);
+            }
+            KeyOutcome::Edited => {}
+            KeyOutcome::Ignored => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Retire de l'album affiché les photos cochées.
+    fn leave_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
+        let ids: Vec<MediaId> = self.picked.iter().copied().collect();
+        if let Err(err) = self.catalog.set_in_album(album, &ids, false) {
+            self.notice = Some(format!("{err:#}"));
+        }
+        self.clear_picks(cx);
+        self.reload(cx);
+    }
+
+    fn delete_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
+        self.notice = Some(match self.catalog.delete_album(album) {
+            Ok(()) => "Album supprimé ; ses photos restent dans la bibliothèque.".to_string(),
+            Err(err) => format!("{err:#}"),
+        });
+        self.set_scope(Scope::All, cx);
+    }
+
+    /// Bandeau des albums : un bouton par album, puis de quoi en créer un.
+    pub(super) fn render_albums(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.albums_open {
+            return None;
+        }
+        let picked = self.picked.len();
+        let albums = self.albums.clone().into_iter().enumerate().map(|(i, album)| {
+            let id = album.id;
+            tag(("album", i), format!("{} ({})", album.name, album.count), self.scope == Scope::Album(id))
+                .on_click(cx.listener(move |this, _, _, cx| this.click_album(id, cx)))
+        });
+        let shown = match self.scope {
+            Scope::Album(album) => Some(album),
+            _ => None,
+        };
+        let hint = match (self.albums.is_empty(), picked) {
+            (true, 0) => "Aucun album : cochez des photos, puis créez-en un.",
+            (_, 0) => "Cliquez sur un album pour le voir.",
+            _ => "Cliquez sur un album pour y ranger les photos cochées.",
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_2()
+                .child(icon("folder").text_color(rgb(0x909090)))
+                .children(albums)
+                .child(match self.naming_album {
+                    true => self
+                        .album_name
+                        .render("album-name", "Nom de l'album", window)
+                        .on_key_down(cx.listener(Self::on_album_key)),
+                    false => tag(("album-new", 0), "Nouvel album…".into(), false).on_click(cx.listener(|this, _, window, cx| {
+                        this.naming_album = true;
+                        this.album_name.focus(window, cx);
+                        cx.notify();
+                    })),
+                })
+                .children(shown.filter(|_| picked > 0).map(|album| {
+                    tag(("album-leave", 0), "Retirer de l'album".into(), false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.leave_album(album, cx)))
+                }))
+                .children(shown.map(|album| {
+                    tag(("album-delete", 0), "Supprimer l'album".into(), false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete_album(album, cx)))
+                }))
+                .child(div().px_2().text_xs().text_color(rgb(0x909090)).child(hint)),
+        )
+    }
+
+    /// Coche, dans chaque rafale, toutes les photos sauf la meilleure.
+    fn pick_spares(&mut self, cx: &mut Context<Self>) {
+        let spares = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| !mark.best));
+        self.picked = spares.copied().collect();
+        cx.notify();
+    }
+
+    /// Boutons de tri, dans la barre du haut.
+    pub(super) fn render_scopes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |id, name, label, scope: Scope, active: bool| {
+            icon_button(id, name, label)
+                .when(active, |button| button.bg(rgb(ACTIVE)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children((self.scope != Scope::All).then(|| {
+                icon_button("scope-all", "x", "Revenir à toutes les photos (Échap)")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_scope(Scope::All, cx)))
+            }))
+            .child(button("scope-favourites", "star", "Favoris (touche F pour en ajouter)", Scope::Favourites, self.scope == Scope::Favourites))
+            .child(
+                icon_button("albums", "folder", "Albums")
+                    .when(self.albums_open, |button| button.bg(rgb(ACTIVE)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.albums_open = !this.albums_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button("events", "calendar", "Événements : photos prises dans la foulée")
+                    .when(self.events_open, |button| button.bg(rgb(ACTIVE)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_events(cx))),
+            )
+            .child(super::icons::separator())
+            .child(button("scope-bursts", "copy", "Rafales : photos presque identiques", Scope::Bursts, self.scope == Scope::Bursts))
+            .child(button("scope-failed", "circle-alert", "Photos ratées : floues, noires ou brûlées", Scope::Failed, self.scope == Scope::Failed))
+    }
+
+    /// Sous la barre du haut : ce que le tri en cours montre, et quoi en faire.
+    pub(super) fn render_scope_hint(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.searching {
+            return None;
+        }
+        let hint = match self.scope {
+            Scope::All | Scope::Album(_) | Scope::Event(_) => return None,
+            Scope::Similar(_) => "Photos qui ressemblent à la première, les plus proches d'abord. Échap pour revenir à toutes les photos.".to_string(),
+            Scope::Favourites if self.ids.is_empty() => "Aucun favori : la touche F ajoute la photo sous le curseur, ou les photos cochées.".to_string(),
+            Scope::Favourites => return None,
+            Scope::Bursts if self.ids.is_empty() => "Aucune rafale : pas de photos presque identiques prises coup sur coup.".to_string(),
+            Scope::Bursts => {
+                let groups = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| mark.best)).count();
+                format!(
+                    "{groups} rafales, {} photos en trop. L'étoile marque la plus nette de chaque rafale.",
+                    self.ids.len().saturating_sub(groups)
+                )
+            }
+            Scope::Failed if self.ids.is_empty() => "Aucune photo ratée.".to_string(),
+            Scope::Failed => format!(
+                "{} photos peut-être ratées, les pires d'abord. Cochez celles à jeter (Espace, ou Cmd+clic), puis Suppr.",
+                self.ids.len()
+            ),
+        };
+        let spares = (self.scope == Scope::Bursts && !self.ids.is_empty()).then(|| {
+            super::editor::chip(("pick-spares", 0), "Cocher les photos en trop", false)
+                .on_click(cx.listener(|this, _, _, cx| this.pick_spares(cx)))
+        });
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .pb_2()
+                .text_xs()
+                .text_color(rgb(0x909090))
+                .child(hint)
+                .children(spares),
+        )
+    }
+
+    /// Étoile d'un favori, en bas à gauche de sa vignette.
+    pub(super) fn favourite_badge() -> impl IntoElement {
+        div().absolute().bottom(px(8.0)).left(px(8.0)).child(icon("star").text_color(rgb(0xffd060)))
+    }
+
+    /// Étoile de la meilleure photo d'une rafale, en haut à droite de sa vignette.
+    pub(super) fn best_badge() -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(8.0))
+            .right(px(8.0))
+            .size(px(24.0))
+            .rounded_full()
+            .bg(rgb(0xe0b040))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon("star").text_color(rgb(0x101010)))
+    }
+}
+
+/// Bouton à libellé variable (nom d'album), atteignable au clavier.
+fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui::Div> {
+    let tag = div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if active { rgb(ACTIVE) } else { rgb(0x2a2a2a) })
+        .hover(|style| style.bg(rgb(0x4a4a4a)))
+        .child(label.clone());
+    super::icons::reachable(tag, label)
+}
+
+/// Place de chaque photo dans les rafales `groups`, dont la première est la meilleure.
+fn marks(groups: &[Vec<MediaId>]) -> HashMap<MediaId, Mark> {
+    let marked = groups.iter().enumerate().flat_map(|(group, ids)| {
+        ids.iter().enumerate().map(move |(rank, id)| (*id, Mark { best: rank == 0, odd: group % 2 == 1 }))
+    });
+    marked.collect()
+}

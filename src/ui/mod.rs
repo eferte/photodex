@@ -1,0 +1,526 @@
+//! Interface GPUI : adaptateur « pilotant » qui ne parle qu'à [`Library`].
+
+mod avatar;
+mod cutout;
+mod editor;
+mod icons;
+mod keyboard;
+mod parallax;
+mod people;
+mod scope;
+mod selection;
+mod settings;
+mod text_input;
+mod thumbs;
+mod timeline;
+mod viewer;
+
+use crate::app::{Library, Progress};
+use crate::domain::ports::{Catalog, ModelPack};
+use crate::domain::{MediaId, Person, PersonId};
+use gpui::{
+    Context, FocusHandle, KeyDownEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
+    UniformListScrollHandle,
+    Window, div, img, prelude::*, px, rgb, uniform_list,
+};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+use icons::icon_button;
+use text_input::{KeyOutcome, TextInput};
+use thumbs::{Source, ThumbCache};
+
+/// Largeur visée d'une vignette quand le nombre de colonnes est automatique.
+const AUTO_CELL: f32 = 180.0;
+const MAX_COLUMNS: usize = 24;
+/// Nombre de points de l'indicateur de recherche.
+const COLUMNS_SETTING: &str = "grid.columns";
+
+pub use icons::Assets;
+
+pub struct Gallery {
+    library: Arc<Library>,
+    catalog: Box<dyn Catalog>,
+    /// Médias affichés, dans l'ordre de la grille.
+    ids: Vec<MediaId>,
+    /// Colonnes choisies par l'utilisateur ; `None` = selon la largeur de la fenêtre.
+    columns: Option<usize>,
+    /// Colonnes et côté des vignettes au dernier rendu.
+    layout: (usize, Pixels),
+    thumbs: ThumbCache,
+    progress: Progress,
+    people: Vec<Person>,
+    /// Vrai quand le bandeau montre la corbeille des personnes.
+    trash_view: bool,
+    /// Nombre de personnes dans la corbeille.
+    trashed: usize,
+    /// Nombre de fusions de personnes qu'on peut encore annuler.
+    undoable: usize,
+    /// Portrait survolé par la souris, montré en grand.
+    hovered: Option<i64>,
+    portraits: ThumbCache,
+    /// Personne dont on filtre les photos.
+    selected: Option<PersonId>,
+    name: TextInput,
+    /// Groupes qui ressemblent à la personne sélectionnée, à fusionner d'un clic.
+    lookalikes: Vec<PersonId>,
+    search: TextInput,
+    /// Résultats de la recherche en cours, les meilleurs d'abord.
+    results: Option<Vec<MediaId>>,
+    /// Numéro de la dernière recherche lancée, pour ignorer les réponses périmées.
+    search_id: u64,
+    /// Vrai tant que la dernière recherche n'a pas répondu.
+    searching: bool,
+    viewer: viewer::Viewer,
+    /// Panneau de réglages, quand il est ouvert.
+    settings: Option<settings::Settings>,
+    /// État des modèles d'IA, pour le bandeau de téléchargement et les réglages.
+    packs: Vec<ModelPack>,
+    /// Fenêtre de choix d'un modèle, quand une fonction en demande un.
+    chooser: Option<parallax::Chooser>,
+    /// Zone des vignettes : une seule étape de tabulation, les flèches y
+    /// déplacent le curseur.
+    grid_focus: FocusHandle,
+    /// Rang, dans `ids`, de la vignette sous le curseur du clavier.
+    grid_cursor: usize,
+    grid_scroll: UniformListScrollHandle,
+    /// Bandeau des personnes : même principe que la zone des vignettes.
+    people_focus: FocusHandle,
+    people_cursor: usize,
+    people_scroll: ScrollHandle,
+    /// Photos cochées dans la grille, et point de départ d'une plage.
+    picked: HashSet<MediaId>,
+    pick_anchor: Option<usize>,
+    /// Photos dont la mise à la corbeille attend confirmation.
+    confirm_trash: Option<Vec<MediaId>>,
+    /// Dernier message de la corbeille.
+    notice: Option<String>,
+    /// Tri en cours de la grille, et place de chaque photo dans les rafales.
+    scope: scope::Scope,
+    marks: std::collections::HashMap<MediaId, scope::Mark>,
+    favourites: HashSet<MediaId>,
+    albums: Vec<crate::domain::Album>,
+    /// Vrai quand le bandeau des albums est déplié.
+    albums_open: bool,
+    /// Nom de l'album en cours de création.
+    album_name: TextInput,
+    naming_album: bool,
+    /// Date de prise de vue de chaque photo, mois de la frise, et rang de la
+    /// première photo de chaque mois avec son étiquette.
+    dates: std::collections::HashMap<MediaId, String>,
+    months: Vec<crate::domain::timeline::Month>,
+    month_starts: std::collections::HashMap<usize, String>,
+    events: Vec<crate::domain::timeline::Event>,
+    event_names: std::collections::HashMap<i64, String>,
+    events_open: bool,
+    event_name: TextInput,
+}
+
+impl Gallery {
+    pub fn new(library: Arc<Library>, cx: &mut Context<Self>) -> anyhow::Result<Self> {
+        let catalog = library.catalog()?;
+        let columns = catalog.setting(COLUMNS_SETTING)?.and_then(|value| value.parse().ok());
+        // Les modèles de base absents sont téléchargés d'office ; l'indexation
+        // qui en dépend démarre à leur arrivée.
+        library.fetch_base_models();
+        library.refresh();
+
+        // Suit l'avancement de l'indexation.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut this = Self {
+            library,
+            catalog,
+            ids: Vec::new(),
+            columns,
+            layout: (1, px(AUTO_CELL)),
+            thumbs: ThumbCache::default(),
+            progress: Progress::default(),
+            people: Vec::new(),
+            trash_view: false,
+            trashed: 0,
+            undoable: 0,
+            hovered: None,
+            portraits: ThumbCache::default(),
+            selected: None,
+            name: TextInput::new(cx),
+            lookalikes: Vec::new(),
+            search: TextInput::new(cx),
+            results: None,
+            search_id: 0,
+            searching: false,
+            viewer: viewer::Viewer::new(cx),
+            settings: None,
+            packs: Vec::new(),
+            chooser: None,
+            grid_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            grid_cursor: 0,
+            grid_scroll: UniformListScrollHandle::new(),
+            people_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            people_cursor: 0,
+            people_scroll: ScrollHandle::new(),
+            picked: HashSet::new(),
+            pick_anchor: None,
+            confirm_trash: None,
+            notice: None,
+            scope: scope::Scope::All,
+            marks: Default::default(),
+            favourites: HashSet::new(),
+            albums: Vec::new(),
+            albums_open: false,
+            album_name: TextInput::new(cx),
+            naming_album: false,
+            dates: Default::default(),
+            months: Vec::new(),
+            month_starts: Default::default(),
+            events: Vec::new(),
+            event_names: Default::default(),
+            events_open: false,
+            event_name: TextInput::new(cx),
+        };
+        this.reload(cx);
+        Ok(this)
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let packs = self.library.model_packs();
+        if packs != self.packs {
+            self.packs = packs;
+            self.resume_chooser(cx);
+            cx.notify();
+        }
+        // Fait avancer la barre de l'agrandissement en cours.
+        if self.library.task_progress().is_some() {
+            cx.notify();
+        }
+        let progress = self.library.progress();
+        if progress != self.progress {
+            self.progress = progress;
+            self.thumbs.retry_missing();
+            self.reload(cx);
+        }
+    }
+
+    /// Relit dans le catalogue ce que l'écran affiche.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_events();
+        let listed = self.catalog.media_ids(self.selected).unwrap_or_default();
+        if let Some(scoped) = self.scoped() {
+            self.results = Some(scoped);
+        }
+        self.favourites = self.catalog.favourites().unwrap_or_default().into_iter().collect();
+        self.albums = self.catalog.albums().unwrap_or_default();
+        self.ids = match &self.results {
+            // Les résultats gardent leur ordre de pertinence.
+            Some(results) => {
+                let listed: HashSet<MediaId> = listed.into_iter().collect();
+                results.iter().copied().filter(|id| listed.contains(id)).collect()
+            }
+            None => listed,
+        };
+        self.reload_months();
+        let trash = self.catalog.people(true).unwrap_or_default();
+        self.trashed = trash.len();
+        self.undoable = self.catalog.undoable_merges().unwrap_or(0);
+        self.people =
+            if self.trash_view { trash } else { self.catalog.people(false).unwrap_or_default() };
+        cx.notify();
+    }
+
+    fn add_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                this.update(cx, |this, _| this.library.add_roots(paths)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn change_columns(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let columns = self.layout.0.saturating_add_signed(delta).clamp(1, MAX_COLUMNS);
+        self.columns = Some(columns);
+        if let Err(err) = self.catalog.set_setting(COLUMNS_SETTING, &columns.to_string()) {
+            eprintln!("réglage des colonnes : {err:#}");
+        }
+        cx.notify();
+    }
+
+    fn on_search_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match self.search.on_key(event, cx) {
+            KeyOutcome::Submitted => self.run_search(cx),
+            KeyOutcome::Cancelled => {
+                self.search.text.clear();
+                self.run_search(cx);
+            }
+            KeyOutcome::Edited => cx.notify(),
+            KeyOutcome::Ignored => {}
+        }
+    }
+
+    /// Lance la recherche en arrière-plan ; une requête vide revient à tout afficher.
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.text.trim().to_string();
+        self.search_id += 1;
+        self.searching = !query.is_empty();
+        self.scope = scope::Scope::All;
+        self.marks.clear();
+        if query.is_empty() {
+            self.results = None;
+            self.reload(cx);
+            return;
+        }
+        cx.notify();
+        let (library, search_id) = (self.library.clone(), self.search_id);
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async move { library.search(&query) }).await;
+            this.update(cx, |this, cx| {
+                // Une recherche plus récente a pu être lancée entre-temps.
+                if this.search_id != search_id {
+                    return;
+                }
+                this.searching = false;
+                match found {
+                    Ok(results) => this.results = Some(results),
+                    Err(err) => eprintln!("recherche : {err:#}"),
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Indicateur affiché par-dessus la grille pendant une recherche.
+    fn render_searching(&self) -> Option<impl IntoElement + use<>> {
+        let label = match self.scope {
+            scope::Scope::All => format!("Recherche de « {} »…", self.search.text.trim()),
+            scope::Scope::Bursts => "Recherche des rafales…".to_string(),
+            scope::Scope::Similar(_) => "Recherche des photos qui ressemblent…".to_string(),
+            scope::Scope::Failed => "Recherche des photos ratées…".to_string(),
+            _ => String::new(),
+        };
+        self.searching.then(|| icons::busy_overlay(label, None))
+    }
+
+    fn cache(&mut self, source: Source) -> &mut ThumbCache {
+        match source {
+            Source::Media => &mut self.thumbs,
+            Source::Face => &mut self.portraits,
+        }
+    }
+
+    /// Charge en arrière-plan les images de `ids` absentes du cache.
+    fn request_images(&mut self, source: Source, ids: &[i64], cx: &mut Context<Self>) {
+        let wanted = self.cache(source).claim_missing(ids);
+        if wanted.is_empty() {
+            return;
+        }
+        let library = self.library.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { thumbs::load(&library, source, &wanted) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.cache(source).insert(loaded);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_rows(
+        &mut self,
+        rows: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let (cols, cell) = self.layout;
+        let visible: Vec<MediaId> =
+            self.ids.iter().skip(rows.start * cols).take(rows.len() * cols).copied().collect();
+        for image in self.thumbs.evict(&visible) {
+            cx.drop_image(image, Some(window));
+        }
+        self.request_images(Source::Media, &visible, cx);
+
+        // Le curseur du clavier n'est montré que si la zone a le focus.
+        let cursor = self.grid_focus.is_focused(window).then_some(self.grid_cursor);
+        let first = rows.start * cols;
+        visible
+            .chunks(cols)
+            .enumerate()
+            .map(|(line, row)| {
+                div().flex().h(cell).children(row.iter().enumerate().map(|(column, &id)| {
+                    let index = first + line * cols + column;
+                    let mark = self.marks.get(&id).copied();
+                    let frame = div()
+                        .size_full()
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .bg(rgb(0x262626))
+                        .border_2()
+                        .border_color(if cursor == Some(index) { rgb(icons::FOCUS) } else { rgb(0x1a1a1a) });
+                    div()
+                        .id(("cell", id as usize))
+                        .size(cell)
+                        .p(px(if mark.is_some() { 6. } else { 2. }))
+                        .when(mark.is_some_and(|mark| mark.odd), |cell| cell.bg(rgb(0x2c3440)))
+                        .cursor_pointer()
+                        .relative()
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            this.click_cell(index, id, event.modifiers(), window, cx);
+                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| this.not_on_photo(id, cx)),
+                        )
+                        .child(match self.thumbs.get(id) {
+                            Some(thumb) => frame.child(
+                                img(thumb.clone()).size_full().object_fit(ObjectFit::Cover),
+                            ),
+                            None => frame,
+                        })
+                        .children(self.picked.contains(&id).then(Self::pick_badge))
+                        .children(mark.is_some_and(|mark| mark.best).then(Self::best_badge))
+                        .children(self.favourites.contains(&id).then(Self::favourite_badge))
+                        .children(self.month_starts.get(&index).cloned().map(Self::month_badge))
+                }))
+            })
+            .collect()
+    }
+
+    fn status(&self) -> String {
+        let Progress { todo, done, active } = self.progress;
+        let count = match (&self.results, self.ids.len()) {
+            (Some(_), n) if self.scope == scope::Scope::All => format!("{n} résultats"),
+            (Some(_), n) => format!("{n} photos"),
+            (None, n) => format!("{n} médias"),
+        };
+        if active > 0 { format!("{count} — indexation {done}/{todo}") } else { count }
+    }
+
+    fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let columns = self.layout.0;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_2()
+            .child(
+                icon_button("add", "folder-plus", "Ajouter un dossier de photos")
+                    .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
+            )
+            .child(
+                icon_button("refresh", "refresh-cw", "Actualiser : chercher les nouvelles photos")
+                    .on_click(cx.listener(|this, _, _, _| this.library.refresh())),
+            )
+            .child(icons::separator())
+            .child(icons::icon("search").text_color(rgb(0x909090)))
+            .child(
+                self.search
+                    .render("search", "Rechercher : montagne, Paulette à la mer…", window)
+                    .on_key_down(cx.listener(Self::on_search_key)),
+            )
+            .child(div().flex_1().px_2().text_color(rgb(0x909090)).child(self.status()))
+            .children(self.render_picks(cx))
+            .child(self.render_scopes(cx))
+            .child(icons::separator())
+            .child(
+                icon_button("fewer", "minus", "Vignettes plus grandes")
+                    .on_click(cx.listener(|this, _, _, cx| this.change_columns(-1, cx))),
+            )
+            .child(icons::icon("grid-3x3").text_color(rgb(0x909090)))
+            .child(div().w(px(20.0)).text_center().child(columns.to_string()))
+            .child(
+                icon_button("more", "plus", "Vignettes plus petites")
+                    .on_click(cx.listener(|this, _, _, cx| this.change_columns(1, cx))),
+            )
+            .child(icons::separator())
+            .child(
+                icon_button("settings", "settings", "Réglages")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+            )
+    }
+}
+
+
+impl Render for Gallery {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Les vignettes se partagent toute la largeur de la fenêtre.
+        let width = window.viewport_size().width - px(self.side_width());
+        let cols = self
+            .columns
+            .unwrap_or(((width / px(AUTO_CELL)) as usize).max(1))
+            .clamp(1, MAX_COLUMNS);
+        self.layout = (cols, width / cols as f32);
+        let row_count = self.ids.len().div_ceil(cols);
+
+        self.keep_focus(window, cx);
+        let root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1a1a1a))
+            .text_color(rgb(0xe0e0e0))
+            .text_sm()
+            .on_key_down(cx.listener(Self::on_root_key));
+        // Visionneuse ouverte : elle couvre tout. Le reste n'est pas dessiné,
+        // pour que la tabulation ne parte pas derrière elle.
+        if self.viewer.current().is_some() {
+            return root
+                .children(self.render_viewer(window, cx))
+                .children(self.render_chooser(cx))
+                .children(self.render_confirm(cx))
+                .into_any_element();
+        }
+        root
+            .child(self.render_toolbar(window, cx))
+            .children(self.render_downloads(cx))
+            .children(self.render_notice())
+            .children(self.render_people(window, cx))
+            .children(self.render_name_bar(window, cx))
+            .children(self.render_lookalikes(cx))
+            .children(self.render_filter_hint())
+            .children(self.render_albums(window, cx))
+            .children(self.render_scope_hint(cx))
+            .child(div().flex().flex_1().min_h_0().children(self.render_events(window, cx)).child(
+                div()
+                    .id("grid-zone")
+                    .track_focus(&self.grid_focus)
+                    .on_key_down(cx.listener(Self::on_grid_key))
+                    .role(gpui::Role::Grid)
+                    .aria_label("Photos")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list("grid", row_count, cx.processor(Self::render_rows))
+                            .track_scroll(&self.grid_scroll)
+                            .size_full(),
+                    )
+                    .children(self.render_searching()),
+            ).children(self.render_timeline(cx)))
+            .children(self.render_enlarged(window))
+            .children(self.render_viewer(window, cx))
+            .children(self.render_settings(window, cx))
+            .children(self.render_chooser(cx))
+            .children(self.render_confirm(cx))
+            .into_any_element()
+    }
+}

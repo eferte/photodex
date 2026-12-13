@@ -1,0 +1,139 @@
+//! Navigation au clavier : Tab passe d'un bouton ou d'une zone à l'autre ;
+//! dans la zone des vignettes et le bandeau des personnes, les flèches
+//! déplacent un curseur et Entrée active l'élément.
+
+use super::Gallery;
+use gpui::{Context, KeyDownEvent, ScrollStrategy, Window};
+
+/// Rangées franchies par Page précédente / Page suivante.
+const PAGE_ROWS: usize = 4;
+
+impl Gallery {
+    /// Garde toujours un élément sous le focus, sans quoi aucune touche
+    /// n'arrive à l'application.
+    pub(super) fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewer_open = self.viewer.current().is_some();
+        let lost = window.focused(cx).is_none();
+        // La visionneuse vient de se fermer : retour à la vignette qu'elle montrait.
+        let closed = !viewer_open && self.viewer.has_focus(window, cx);
+        if (lost && !viewer_open) || closed {
+            self.grid_focus.focus(window, cx);
+        }
+        self.grid_cursor = self.grid_cursor.min(self.ids.len().saturating_sub(1));
+        self.people_cursor = self.people_cursor.min(self.people.len().saturating_sub(1));
+    }
+
+    /// Tab et Maj+Tab : élément suivant ou précédent, partout dans la fenêtre.
+    pub(super) fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "tab" {
+            return;
+        }
+        if event.keystroke.modifiers.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Amène la vignette `index` sous le curseur et à l'écran.
+    pub(super) fn point_at_cell(&mut self, index: usize) {
+        self.grid_cursor = index.min(self.ids.len().saturating_sub(1));
+        let columns = self.layout.0.max(1);
+        self.grid_scroll.scroll_to_item(self.grid_cursor / columns, ScrollStrategy::Nearest);
+    }
+
+    pub(super) fn on_grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_key(&event.keystroke.key, cx) {
+            return;
+        }
+        let (columns, last) = (self.layout.0.max(1), self.ids.len().saturating_sub(1));
+        let cursor = self.grid_cursor;
+        let modifiers = event.keystroke.modifiers;
+        let target = match event.keystroke.key.as_str() {
+            // Espace coche la photo ; Entrée l'ouvre.
+            "space" => {
+                self.toggle_pick(cursor);
+                cx.notify();
+                return cx.stop_propagation();
+            }
+            "delete" | "backspace" => {
+                self.ask_trash(window, cx);
+                return cx.stop_propagation();
+            }
+            "escape" if !self.picked.is_empty() => {
+                self.clear_picks(cx);
+                return cx.stop_propagation();
+            }
+            "escape" if self.scope != super::scope::Scope::All => {
+                self.set_scope(super::scope::Scope::All, cx);
+                return cx.stop_propagation();
+            }
+            "a" if modifiers.platform || modifiers.control => {
+                self.pick_range(0, last);
+                cx.notify();
+                return cx.stop_propagation();
+            }
+            "f" if !modifiers.platform && !modifiers.control => {
+                self.toggle_favourite_aimed(cx);
+                return cx.stop_propagation();
+            }
+            "left" => cursor.saturating_sub(1),
+            "right" => cursor + 1,
+            "up" => cursor.checked_sub(columns).unwrap_or(cursor),
+            "down" if cursor + columns <= last => cursor + columns,
+            "down" => cursor,
+            "pageup" => cursor.saturating_sub(columns * PAGE_ROWS),
+            "pagedown" => cursor + columns * PAGE_ROWS,
+            "home" => 0,
+            "end" => last,
+            "enter" => {
+                if let Some(&id) = self.ids.get(cursor) {
+                    self.open_viewer(id, window, cx);
+                }
+                return cx.stop_propagation();
+            }
+            _ => return,
+        };
+        // Maj + flèche : la plage cochée s'étend jusqu'à la nouvelle position.
+        let anchor = self.pick_anchor.unwrap_or(cursor);
+        self.point_at_cell(target);
+        if modifiers.shift {
+            self.pick_range(anchor, self.grid_cursor);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn on_people_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.people.len().saturating_sub(1);
+        let cursor = self.people_cursor;
+        let target = match event.keystroke.key.as_str() {
+            "left" => cursor.saturating_sub(1),
+            "right" => cursor + 1,
+            "home" => 0,
+            "end" => last,
+            "enter" | "space" => {
+                if let Some(person) = self.people.get(cursor) {
+                    self.toggle_person(person.id, window, cx);
+                    // Le champ du nom prend la main ; on la rend au bandeau
+                    // pour continuer à parcourir.
+                    self.people_focus.focus(window, cx);
+                }
+                return cx.stop_propagation();
+            }
+            "delete" | "backspace" => {
+                if let Some(person) = self.people.get(cursor) {
+                    self.trash_person(person.id, cx);
+                }
+                return cx.stop_propagation();
+            }
+            _ => return,
+        };
+        self.people_cursor = target.min(last);
+        self.people_scroll.scroll_to_item(self.people_cursor);
+        cx.stop_propagation();
+        cx.notify();
+    }
+}

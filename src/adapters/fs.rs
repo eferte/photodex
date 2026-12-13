@@ -1,0 +1,46 @@
+use crate::domain::ports::MediaSource;
+use crate::domain::{FileStamp, FoundFile, MediaKind};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// Système de fichiers local (disques internes, externes, partages montés).
+pub struct LocalFiles;
+
+impl MediaSource for LocalFiles {
+    fn list(&self, root: &Path) -> Option<Vec<FoundFile>> {
+        if !root.is_dir() {
+            return None;
+        }
+        let walker = walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+            // Ignore les fichiers et dossiers cachés (.Trashes, .DS_Store, ...).
+            e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
+        });
+        let files = walker
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| {
+                let kind = MediaKind::from_extension(entry.path().extension()?.to_str()?)?;
+                let meta = entry.metadata().ok()?;
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64);
+                Some(FoundFile {
+                    rel_path: entry.path().strip_prefix(root).ok()?.to_string_lossy().into_owned(),
+                    kind,
+                    stamp: FileStamp { size: meta.len(), mtime },
+                })
+            })
+            .collect();
+        Some(files)
+    }
+
+    fn trash(&self, path: &Path) -> anyhow::Result<()> {
+        trash::delete(path).map_err(|err| anyhow::anyhow!("mise à la corbeille de {} : {err}", path.display()))
+    }
+
+    fn is_available(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}

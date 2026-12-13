@@ -1,0 +1,412 @@
+//! Bandeau des personnes : filtrer la grille sur quelqu'un et lui donner un nom.
+
+use super::Gallery;
+use super::icons::{FOCUS, reachable};
+use super::text_input::KeyOutcome;
+use super::thumbs::Source;
+use crate::domain::PersonId;
+use gpui::{
+    Context, KeyDownEvent, MouseButton, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
+};
+
+const PORTRAIT: f32 = 56.0;
+const MAX_LOOKALIKES: usize = 12;
+/// Côté du portrait agrandi au survol.
+const ENLARGED: f32 = 224.0;
+
+impl Gallery {
+    /// Sélectionne la personne, ou la désélectionne si elle l'était déjà.
+    pub(super) fn toggle_person(&mut self, id: PersonId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = (self.selected != Some(id)).then_some(id);
+        self.name.text = self
+            .people
+            .iter()
+            .find(|person| Some(person.id) == self.selected)
+            .and_then(|person| person.name.clone())
+            .unwrap_or_default();
+        if self.selected.is_some() && !self.trash_view {
+            self.name.focus(window, cx);
+        }
+        self.find_lookalikes();
+        self.reload(cx);
+    }
+
+    /// Cherche les groupes qui ressemblent à la personne sélectionnée.
+    fn find_lookalikes(&mut self) {
+        self.lookalikes = self
+            .selected
+            .and_then(|person| self.library.similar_people(person).ok())
+            .unwrap_or_default();
+    }
+
+    /// Confirme que `other` est la personne sélectionnée : les deux groupes fusionnent.
+    fn merge_into_selected(&mut self, other: PersonId, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected else { return };
+        if let Err(err) = self.catalog.merge_persons(other, selected, true) {
+            eprintln!("fusion : {err:#}");
+        }
+        self.find_lookalikes();
+        self.reload(cx);
+    }
+
+    /// Met la personne à la corbeille, ou l'en ressort si on regarde la corbeille.
+    pub(super) fn trash_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
+        if let Err(err) = self.catalog.trash_person(id, !self.trash_view) {
+            eprintln!("corbeille : {err:#}");
+        }
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.find_lookalikes();
+        self.reload(cx);
+    }
+
+    /// Personne sur laquelle la grille est filtrée : celle du bandeau, sinon
+    /// celle dont le prénom est seul dans la recherche.
+    pub(super) fn filtered_person(&self) -> Option<&crate::domain::Person> {
+        let query = self.search.text.trim().to_lowercase();
+        self.people.iter().find(|person| {
+            Some(person.id) == self.selected
+                || (self.selected.is_none()
+                    && self.results.is_some()
+                    && person.name.as_ref().is_some_and(|name| name.to_lowercase() == query))
+        })
+    }
+
+    /// « Cette personne n'est pas sur cette photo » : la photo quitte ses résultats.
+    pub(super) fn not_on_photo(&mut self, media: crate::domain::MediaId, cx: &mut Context<Self>) {
+        let Some(person) = self.filtered_person().map(|person| person.id) else { return };
+        if let Err(err) = self.catalog.detach_person(media, person) {
+            eprintln!("retrait : {err:#}");
+        }
+        if let Some(results) = &mut self.results {
+            results.retain(|id| *id != media);
+        }
+        self.reload(cx);
+    }
+
+    /// Rappel du geste, quand la grille est filtrée sur une personne.
+    pub(super) fn render_filter_hint(&self) -> Option<impl IntoElement + use<>> {
+        let name = self.filtered_person()?.name.clone().unwrap_or_else(|| "cette personne".into());
+        Some(div().px_2().pb_2().text_xs().text_color(rgb(0x909090)).child(format!(
+            "Clic droit sur une photo où {name} ne figure pas pour la retirer de ses photos."
+        )))
+    }
+
+    /// Annule la dernière fusion et sélectionne la personne qui réapparaît.
+    fn undo_merge(&mut self, cx: &mut Context<Self>) {
+        match self.catalog.undo_merge() {
+            Ok(restored) => self.selected = restored.filter(|_| !self.trash_view),
+            Err(err) => eprintln!("annulation : {err:#}"),
+        }
+        self.name.text.clear();
+        self.find_lookalikes();
+        self.reload(cx);
+    }
+
+    /// Suit le portrait survolé, pour le montrer en grand.
+    fn hover_portrait(&mut self, face: i64, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.hovered = Some(face);
+        } else if self.hovered == Some(face) {
+            self.hovered = None;
+        }
+        cx.notify();
+    }
+
+    /// Portrait survolé, agrandi à côté de la souris.
+    pub(super) fn render_enlarged(&self, window: &Window) -> Option<impl IntoElement + use<>> {
+        let image = self.portraits.get(self.hovered?)?.clone();
+        let (mouse, viewport) = (window.mouse_position(), window.viewport_size());
+        let left = (f32::from(mouse.x) + 16.0).min(f32::from(viewport.width) - ENLARGED - 8.0);
+        let top = (f32::from(mouse.y) + 24.0).min(f32::from(viewport.height) - ENLARGED - 8.0);
+        Some(
+            div()
+                .absolute()
+                .left(px(left.max(0.0)))
+                .top(px(top.max(0.0)))
+                .size(px(ENLARGED))
+                .rounded_md()
+                .overflow_hidden()
+                .border_2()
+                .border_color(rgb(0xe0e0e0))
+                .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+        )
+    }
+
+    fn toggle_trash_view(&mut self, cx: &mut Context<Self>) {
+        self.trash_view = !self.trash_view;
+        self.selected = None;
+        self.lookalikes.clear();
+        self.reload(cx);
+    }
+
+    fn on_name_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match self.name.on_key(event, cx) {
+            KeyOutcome::Submitted => self.commit_name(cx),
+            KeyOutcome::Edited => cx.notify(),
+            KeyOutcome::Cancelled | KeyOutcome::Ignored => {}
+        }
+    }
+
+    fn commit_name(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        match self.catalog.name_person(id, &self.name.text) {
+            // Si le nom existait déjà, les deux personnes ont été fusionnées.
+            Ok(kept) => self.selected = Some(kept),
+            Err(err) => eprintln!("nommage : {err:#}"),
+        }
+        self.find_lookalikes();
+        self.reload(cx);
+    }
+
+    pub(super) fn render_people(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.people.is_empty() && self.trashed == 0 && !self.trash_view {
+            return None;
+        }
+        let covers: Vec<i64> = self.people.iter().map(|person| person.cover).collect();
+        self.request_images(Source::Face, &covers, cx);
+
+        // Le curseur du clavier n'est montré que si le bandeau a le focus.
+        let cursor = self.people_focus.is_focused(window).then_some(self.people_cursor);
+        let chips: Vec<_> = self
+            .people
+            .iter()
+            .enumerate()
+            .map(|(index, person)| {
+                let (id, cover) = (person.id, person.cover);
+                let portrait = div().size(px(PORTRAIT)).rounded_full().overflow_hidden();
+                let portrait = match self.portraits.get(person.cover) {
+                    Some(image) => {
+                        portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                    }
+                    None => portrait.bg(rgb(0x2a2a2a)),
+                };
+                // Au survol, une pastille dans le coin du portrait : poubelle pour ne
+                // plus proposer la personne, flèche pour la ressortir de la corbeille.
+                let corner = (self.hovered == Some(cover)).then(|| {
+                    let white = rgb(0xffffff);
+                    // Poubelle dessinée : poignée, couvercle, cuve.
+                    let bin = div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(div().w(px(5.0)).h(px(2.0)).bg(white))
+                        .child(div().w(px(13.0)).h(px(2.0)).bg(white))
+                        .child(div().mt(px(1.0)).w(px(9.0)).h(px(9.0)).rounded_b_sm().bg(white));
+                    let (resting, lit) = if self.trash_view {
+                        (rgb(0x2f8f4f), rgb(0x3fae62))
+                    } else {
+                        (rgb(0xd03030), rgb(0xf04040))
+                    };
+                    div()
+                        .id(("person-trash", id as usize))
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(4.0))
+                        .size(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(0xb0b0b0))
+                        .bg(resting)
+                        .hover(move |style| style.bg(lit))
+                        .text_color(white)
+                        .map(|corner| if self.trash_view { corner.child("↩") } else { corner.child(bin) })
+                        // Au clic enfoncé, pour que la vignette ne soit pas sélectionnée.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.trash_person(id, cx);
+                            }),
+                        )
+                });
+                div()
+                    .id(("person", id as usize))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w(px(PORTRAIT + 24.0))
+                    .p_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(self.selected == Some(id), |chip| chip.bg(rgb(0x2f4f7f)))
+                    .border_2()
+                    .border_color(if cursor == Some(index) { rgb(FOCUS) } else { rgba(0x00000000) })
+                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.people_cursor = index;
+                        this.toggle_person(id, window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| this.trash_person(id, cx)),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.hover_portrait(cover, *hovered, cx);
+                    }))
+                    .child(portrait)
+                    .children(corner)
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_center()
+                            .child(person.name.clone().unwrap_or_else(|| "?".into())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x909090))
+                            .child(person.face_count.to_string()),
+                    )
+            })
+            .collect();
+
+        let hint = if self.trash_view {
+            "Corbeille : ces personnes ne sont plus proposées. Survolez une vignette et cliquez ↩ pour la reproposer."
+        } else {
+            "Personnes : clic ou Entrée pour voir ses photos et la nommer. La poubelle au survol (ou la touche Suppr) cesse de proposer la personne, sans toucher aux photos."
+        };
+        let trash_label =
+            if self.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.trashed) };
+        let trash = div()
+            .id("trash-view")
+            .px_2()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .when(self.trash_view, |button| button.bg(rgb(0x2f4f7f)))
+            .hover(|style| style.bg(rgb(0x3a3a3a)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_trash_view(cx)))
+            .child(trash_label.clone());
+        let trash = reachable(trash, trash_label);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .px_2()
+                .pb_2()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(0x909090)).child(hint))
+                        .child(trash)
+                        .children((self.undoable > 0).then(|| {
+                            let undo = div()
+                                .id("undo-merge")
+                                .px_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(|style| style.bg(rgb(0x3a3a3a)))
+                                .on_click(cx.listener(|this, _, _, cx| this.undo_merge(cx)))
+                                .child("Annuler la dernière fusion");
+                            reachable(undo, "Annuler la dernière fusion")
+                        })),
+                )
+                .child(
+                    div()
+                        .id("people")
+                        .track_focus(&self.people_focus)
+                        .on_key_down(cx.listener(Self::on_people_key))
+                        .role(gpui::Role::ListBox)
+                        .aria_label("Personnes")
+                        .flex()
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.people_scroll)
+                        .children(chips),
+                ),
+        )
+    }
+
+    /// Champ de saisie du nom, visible quand une personne est sélectionnée.
+    pub(super) fn render_name_bar(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.selected?;
+        let bar = div().flex().items_center().gap_2().px_2().pb_2();
+        if self.trash_view {
+            return None;
+        }
+        Some(
+            bar.child("Nom :")
+                .child(
+                    self.name
+                        .render("name", "Qui est-ce ?", window)
+                        .on_key_down(cx.listener(Self::on_name_key)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x909090))
+                        .child("Entrée pour valider. Un nom déjà utilisé fusionne les deux personnes."),
+                ),
+        )
+    }
+
+    /// Groupes ressemblants, visibles quand une personne est sélectionnée.
+    pub(super) fn render_lookalikes(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.selected?;
+        let chips: Vec<_> = self
+            .lookalikes
+            .iter()
+            .filter_map(|id| self.people.iter().find(|person| person.id == *id))
+            .take(MAX_LOOKALIKES)
+            .map(|person| {
+                let (id, cover) = (person.id, person.cover);
+                let portrait = div().size(px(40.0)).rounded_full().overflow_hidden();
+                let portrait = match self.portraits.get(person.cover) {
+                    Some(image) => {
+                        portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                    }
+                    None => portrait.bg(rgb(0x2a2a2a)),
+                };
+                div()
+                    .id(("lookalike", id as usize))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.merge_into_selected(id, cx)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.hover_portrait(cover, *hovered, cx);
+                    }))
+                    .child(portrait)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x909090))
+                            .child(format!("{} photos", person.face_count)),
+                    )
+            })
+            .collect();
+        if chips.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .pb_2()
+                .child("Même personne ? Cliquez pour fusionner :")
+                .child(div().id("lookalikes").flex().gap_1().overflow_x_scroll().children(chips)),
+        )
+    }
+}

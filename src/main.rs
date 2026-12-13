@@ -1,0 +1,207 @@
+//! Racine de composition : c'est ici, et seulement ici, que les adaptateurs
+//! sont choisis et branchés sur le cœur.
+
+mod adapters;
+mod app;
+mod domain;
+mod ui;
+
+use adapters::{
+    exif::ExifDate,
+    faces::FaceAnalyzer,
+    fs::LocalFiles,
+    imaging::LocalImages,
+    models::LocalModels,
+    prefs::FilePreferences,
+    siglip::{SiglipImages, SiglipText},
+    sqlite::SqliteCatalog,
+    thumbnail::Thumbnailer,
+};
+use domain::ports::{Analyzer, Catalog, Preferences};
+use gpui::{
+    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
+};
+use std::path::PathBuf;
+
+actions!(photodex, [Quit]);
+
+/// Dossier de données : `$PHOTODEX_HOME`, sinon `~/.photodex` (`%USERPROFILE%`
+/// sous Windows). Il contient `photodex.db` et `models/`.
+fn data_dir() -> PathBuf {
+    let dir = std::env::var_os("PHOTODEX_HOME").map_or_else(
+        || {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            home.map_or_else(|| PathBuf::from("."), PathBuf::from).join(".photodex")
+        },
+        PathBuf::from,
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn report(result: anyhow::Result<()>) {
+    if let Err(err) = result {
+        eprintln!("erreur : {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn print_search(library: &app::Library, query: &str) -> anyhow::Result<()> {
+    let catalog = library.catalog()?;
+    let found = library.search(query)?;
+    eprintln!("{} résultats", found.len());
+    for id in found.into_iter().take(20) {
+        println!("{}", catalog.media_path(id)?.display());
+    }
+    Ok(())
+}
+
+/// Où chercher les moteurs externes : livrés à côté de l'exécutable, sinon
+/// dans le dossier de données.
+fn engines_dirs(data_dir: &std::path::Path) -> Vec<PathBuf> {
+    beside_exe(&["engines"]).into_iter().chain([data_dir.join("engines")]).collect()
+}
+
+/// Dossiers `names` existants, cherchés à partir du dossier de l'exécutable.
+fn beside_exe(names: &[&str]) -> Vec<PathBuf> {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf())) else {
+        return Vec::new();
+    };
+    names.iter().map(|name| dir.join(name)).filter(|path| path.is_dir()).collect()
+}
+
+fn main() {
+    let data_dir = data_dir();
+    // Les analyseurs tournent dans cet ordre ; en ajouter un = une ligne ici.
+    let mut analyzers: Vec<Box<dyn Analyzer>> = vec![Box::new(Thumbnailer), Box::new(ExifDate), Box::new(adapters::quality::Quality), Box::new(adapters::exif::ExifPlace)];
+    let preferences = FilePreferences::new(data_dir.clone());
+    let locations = preferences.locations();
+    // Les modèles absents sont téléchargés au lancement ; d'ici là, les
+    // analyseurs qui en dépendent attendent.
+    let models = locations.models.clone();
+    // Les modèles livrés avec l'application s'installent sans téléchargement.
+    let store = LocalModels::new(models.clone(), preferences.model_sources());
+    for shipped in beside_exe(&["models", "../Resources/models"]) {
+        store.adopt(&shipped);
+    }
+    let faces = FaceAnalyzer::new(&models);
+    analyzers.push(Box::new(SiglipImages::new(&models)));
+    analyzers.push(Box::new(faces.clone()));
+    analyzers.push(Box::new(adapters::ocr::TextReader::new(&models)));
+    let db_path = locations.index;
+    let library = app::Library::new(
+        Box::new(move || Ok(Box::new(SqliteCatalog::open(&db_path)?) as Box<dyn Catalog>)),
+        Box::new(LocalFiles),
+        analyzers,
+        Some(Box::new(SiglipText::new(&models))),
+        Box::new(LocalImages),
+        Some(Box::new(faces)),
+        Box::new(adapters::depth::DepthAnything::new(&models)),
+        Box::new(adapters::cutout::BiRefNet::new(&models)),
+        Box::new(adapters::select::ClickSelector::new(&models)),
+        Box::new(adapters::upscale::TiledUpscaler::new(&models)),
+        Box::new(adapters::erase::MiGan::new(&models)),
+        Box::new(adapters::stylize::Stylizers::new(&models)),
+        Some(Box::new(SiglipImages::new(&models))),
+        Box::new(adapters::paint::SdCli::new(&models, &engines_dirs(&data_dir))),
+        Box::new(store),
+        Box::new(preferences),
+    );
+    // Sans fenêtre : `photodex --index [dossier...]` indexe puis rend la main,
+    // `photodex --search <texte>` affiche les meilleurs résultats.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--shipped-models") => {
+            // Pour les scripts de livraison : les modèles à joindre à l'application.
+            for file in adapters::models::shipped_files() {
+                println!("{file}");
+            }
+            return;
+        }
+        Some("--index") => {
+            let roots = args[1..].iter().map(PathBuf::from).collect();
+            return report(
+                library.fetch_base_models_blocking().and_then(|()| library.index_blocking(roots)),
+            );
+        }
+        Some("--scores") => {
+            // Outil de réglage : proximités à quelques rangs, pour chaque description.
+            for query in &args[1..] {
+                match library.search_scores(query) {
+                    Ok(scores) => {
+                        let at = |rank: usize| scores.get(rank).map_or(0.0, |(score, _)| *score);
+                        println!(
+                            "{query:28} 1:{:.3} 5:{:.3} 20:{:.3} 50:{:.3} 100:{:.3} 300:{:.3} médiane:{:.3}",
+                            at(0), at(4), at(19), at(49), at(99), at(299), at(scores.len() / 2)
+                        );
+                    }
+                    Err(err) => eprintln!("{err:#}"),
+                }
+            }
+            return;
+        }
+        Some("--details") => {
+            // Ce que le panneau d'informations montre pour ces photos (par identifiant).
+            for id in args[1..].iter().filter_map(|id| id.parse().ok()) {
+                match library.details(id) {
+                    Ok(details) => details.iter().for_each(|(label, value)| println!("{label:28} {value}")),
+                    Err(err) => eprintln!("{err:#}"),
+                }
+            }
+            return;
+        }
+        Some("--tidy") => {
+            // Outil de réglage : ce que le ménage trouverait.
+            match (library.bursts(), library.failed_shots()) {
+                (Ok(bursts), Ok(failed)) => {
+                    let spare: usize = bursts.iter().map(|burst| burst.len() - 1).sum();
+                    let largest = bursts.iter().map(Vec::len).max().unwrap_or(0);
+                    println!("{} rafales, {spare} photos en trop, la plus longue : {largest} ; {} photos ratées", bursts.len(), failed.len());
+                    for burst in bursts.iter().take(6) {
+                        println!("  {burst:?}");
+                    }
+                }
+                (bursts, failed) => eprintln!("{:#?} {:#?}", bursts.err(), failed.err()),
+            }
+            return;
+        }
+        Some("--search") => {
+            return report(
+                library
+                    .fetch_base_models_blocking()
+                    .and_then(|()| print_search(&library, &args[1..].join(" "))),
+            );
+        }
+        _ => {}
+    }
+    // `photodex <dossier>...` ajoute des dossiers dès le lancement.
+    if !args.is_empty() {
+        library.add_roots(args.iter().map(PathBuf::from).collect());
+    }
+
+    // Mesure du poste à part, pour ne pas retarder l'ouverture de la fenêtre.
+    let measured = library.clone();
+    std::thread::spawn(move || measured.set_machine(adapters::machine::measure()));
+    gpui_platform::application().with_assets(ui::Assets).run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus([Menu::new("Photodex").items([MenuItem::action("Quitter", Quit)])]);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Photodex".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|cx| ui::Gallery::new(library, cx).expect("ouverture du catalogue")),
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
