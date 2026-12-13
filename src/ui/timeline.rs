@@ -21,7 +21,7 @@ impl Gallery {
     fn chronological(&self) -> bool {
         match self.scope {
             Scope::Bursts | Scope::Failed | Scope::Similar(_) => false,
-            Scope::All => self.results.is_none(),
+            Scope::All => self.search.results.is_none(),
             _ => true,
         }
     }
@@ -29,37 +29,38 @@ impl Gallery {
     /// Relit les dates et les événements ; à appeler avant de lister les photos.
     pub(super) fn reload_events(&mut self) {
         let shots = self.catalog.shots().unwrap_or_default();
-        self.events = timeline::events(&shots);
-        self.event_names = self
+        self.timeline.events = timeline::events(&shots);
+        self.timeline.event_names = self
+            .timeline
             .events
             .iter()
             .filter_map(|event| Some((event.key(), self.catalog.setting(&name_setting(event.key())).ok()??)))
             .collect();
-        self.dates = shots.into_iter().map(|shot| (shot.id, shot.taken_at)).collect();
+        self.timeline.dates = shots.into_iter().map(|shot| (shot.id, shot.taken_at)).collect();
     }
 
     /// Recalcule les mois de la frise ; à appeler une fois les photos listées.
     pub(super) fn reload_months(&mut self) {
-        self.months = match self.chronological() {
-            true => timeline::months(self.ids.iter().map(|id| self.dates.get(id).map(String::as_str))),
+        self.timeline.months = match self.chronological() {
+            true => timeline::months(self.ids.iter().map(|id| self.timeline.dates.get(id).map(String::as_str))),
             false => Vec::new(),
         };
-        let several_years = self.months.first().map(|month| month.year) != self.months.last().map(|month| month.year);
-        self.month_starts = self.months.iter().map(|month| (month.first, month.label(several_years))).collect();
+        let several_years = self.timeline.months.first().map(|month| month.year) != self.timeline.months.last().map(|month| month.year);
+        self.timeline.month_starts = self.timeline.months.iter().map(|month| (month.first, month.label(several_years))).collect();
     }
 
     /// Largeur prise par la frise et la liste des événements.
     pub(super) fn side_width(&self) -> f32 {
-        let timeline = if self.months.len() > 1 { TIMELINE_WIDTH } else { 0.0 };
-        timeline + if self.events_open { EVENTS_WIDTH } else { 0.0 }
+        let timeline = if self.timeline.months.len() > 1 { TIMELINE_WIDTH } else { 0.0 };
+        timeline + if self.timeline.open { EVENTS_WIDTH } else { 0.0 }
     }
 
     pub(super) fn event(&self, key: i64) -> Option<&Event> {
-        self.events.iter().find(|event| event.key() == key)
+        self.timeline.events.iter().find(|event| event.key() == key)
     }
 
     fn event_title(&self, event: &Event) -> String {
-        self.event_names.get(&event.key()).cloned().unwrap_or_else(|| event.title())
+        self.timeline.event_names.get(&event.key()).cloned().unwrap_or_else(|| event.title())
     }
 
     /// Étiquette du mois, sur la première photo de chaque mois.
@@ -77,14 +78,14 @@ impl Gallery {
 
     /// La frise : un bouton par mois, l'année en tête de chaque série.
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.months.len() < 2 {
+        if self.timeline.months.len() < 2 {
             return None;
         }
-        let columns = self.layout.0.max(1);
-        let current = self.months.iter().rposition(|month| month.first <= self.grid_cursor);
+        let columns = self.grid.layout.0.max(1);
+        let current = self.timeline.months.iter().rposition(|month| month.first <= self.grid.cursor);
         let mut year = None;
         let mut entries = Vec::new();
-        for (i, month) in self.months.iter().enumerate() {
+        for (i, month) in self.timeline.months.iter().enumerate() {
             if year != Some(month.year) {
                 year = Some(month.year);
                 entries.push(div().pt_2().font_weight(gpui::FontWeight::BOLD).child(month.year.to_string()).into_any_element());
@@ -100,9 +101,9 @@ impl Gallery {
                 .hover(|style| style.bg(rgb(0x3a3a3a)))
                 .child(month.label(false))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.grid_cursor = first;
-                    this.grid_scroll.scroll_to_item(first / columns, ScrollStrategy::Top);
-                    this.grid_focus.focus(window, cx);
+                    this.grid.cursor = first;
+                    this.grid.scroll.scroll_to_item(first / columns, ScrollStrategy::Top);
+                    this.grid.focus.focus(window, cx);
                     cx.notify();
                 }));
             entries.push(reachable(button, format!("Aller à {}", month.label(true))).into_any_element());
@@ -123,21 +124,21 @@ impl Gallery {
     }
 
     pub(super) fn toggle_events(&mut self, cx: &mut Context<Self>) {
-        self.events_open = !self.events_open;
+        self.timeline.open = !self.timeline.open;
         cx.notify();
     }
 
     fn on_event_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Scope::Event(key) = self.scope else { return };
-        match self.event_name.on_key(event, cx) {
+        match self.timeline.name.on_key(event, cx) {
             KeyOutcome::Submitted => {
-                if let Err(err) = self.catalog.set_setting(&name_setting(key), self.event_name.text.trim()) {
+                if let Err(err) = self.catalog.set_setting(&name_setting(key), self.timeline.name.text.trim()) {
                     self.notice = Some(super::words::said(&err));
                 }
                 self.reload(cx);
-                self.grid_focus.focus(window, cx);
+                self.grid.focus.focus(window, cx);
             }
-            KeyOutcome::Cancelled => self.grid_focus.focus(window, cx),
+            KeyOutcome::Cancelled => self.grid.focus.focus(window, cx),
             KeyOutcome::Edited => {}
             KeyOutcome::Ignored => return,
         }
@@ -148,7 +149,7 @@ impl Gallery {
     /// Liste des événements, du plus récent au plus ancien ; celui qu'on
     /// regarde peut être renommé.
     pub(super) fn render_events(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.events_open {
+        if !self.timeline.open {
             return None;
         }
         let shown = match self.scope {
@@ -156,6 +157,7 @@ impl Gallery {
             _ => None,
         };
         let rows: Vec<_> = self
+            .timeline
             .events
             .iter()
             .enumerate()
@@ -175,14 +177,14 @@ impl Gallery {
                     .child(div().text_color(rgb(0xb8b8b8)).child(event.ids.len().to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_scope(Scope::Event(key), cx);
-                        let name = this.event_names.get(&key).cloned().unwrap_or_default();
-                        this.event_name.text = name;
+                        let name = this.timeline.event_names.get(&key).cloned().unwrap_or_default();
+                        this.timeline.name.text = name;
                     }));
                 reachable(row, title)
             })
             .collect();
         let rename = shown.is_some().then(|| {
-            self.event_name
+            self.timeline.name
                 .render("event-name", "Nommer cet événement", window)
                 .min_w(px(EVENTS_WIDTH - 24.0))
                 .on_key_down(cx.listener(Self::on_event_key))
@@ -194,8 +196,8 @@ impl Gallery {
                 .flex_none()
                 .h_full()
                 .overflow_y_scroll()
-                .track_scroll(&self.events_scroll)
-                .on_key_down(super::scroll::keys(&self.events_scroll))
+                .track_scroll(&self.timeline.scroll)
+                .on_key_down(super::scroll::keys(&self.timeline.scroll))
                 .px_2()
                 .flex()
                 .flex_col()

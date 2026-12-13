@@ -20,7 +20,7 @@ impl Gallery {
         // Le focus quitte le bouton cliqué : Entrée doit répondre, pas le rejouer.
         match self.viewer.current() {
             Some(_) => self.viewer.focus_root(window, cx),
-            None => self.grid_focus.focus(window, cx),
+            None => self.grid.focus.focus(window, cx),
         }
         self.confirm = Some(confirm);
         cx.notify();
@@ -44,7 +44,7 @@ impl Gallery {
                 "Abandonner (Entrée)",
             ),
             Confirm::DeleteAlbum(album) => (
-                match self.albums.iter().find(|other| other.id == album) {
+                match self.albums.list.iter().find(|other| other.id == album) {
                     Some(album) => format!("Supprimer l'album « {} » ?", album.name),
                     None => "Supprimer cet album ?".to_string(),
                 },
@@ -93,16 +93,16 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let anchor = self.pick_anchor.unwrap_or(self.grid_cursor);
-        self.grid_cursor = index;
+        let anchor = self.picks.anchor.unwrap_or(self.grid.cursor);
+        self.grid.cursor = index;
         if modifiers.shift {
             self.pick_range(anchor, index);
-        } else if modifiers.platform || modifiers.control || !self.picked.is_empty() {
+        } else if modifiers.platform || modifiers.control || !self.picks.picked.is_empty() {
             self.toggle_pick(index);
         } else {
             return self.open_viewer(id, window, cx);
         }
-        self.grid_focus.focus(window, cx);
+        self.grid.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -149,18 +149,18 @@ impl Gallery {
                     .p_1()
                     .rounded_md()
                     .bg(gpui::rgba(0x000000d0))
-                    .child(button("cell-pick", "check", self.picked.contains(&id)).on_click(cx.listener(
+                    .child(button("cell-pick", "check", self.picks.picked.contains(&id)).on_click(cx.listener(
                         move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.grid_cursor = index;
+                            this.grid.cursor = index;
                             this.toggle_pick(index);
-                            this.grid_focus.focus(window, cx);
+                            this.grid.focus.focus(window, cx);
                             cx.notify();
                         },
                     )))
                     .child(button("cell-open", "maximize", false).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.grid_cursor = index;
+                        this.grid.cursor = index;
                         this.open_viewer(id, window, cx);
                     })))
                     .child(button("cell-favourite", "star", self.favourites.contains(&id)).on_click(cx.listener(
@@ -180,31 +180,31 @@ impl Gallery {
     /// Coche ou décoche la vignette `index`.
     pub(super) fn toggle_pick(&mut self, index: usize) {
         let Some(&id) = self.ids.get(index) else { return };
-        if !self.picked.remove(&id) {
-            self.picked.insert(id);
+        if !self.picks.picked.remove(&id) {
+            self.picks.picked.insert(id);
         }
-        self.pick_anchor = Some(index);
+        self.picks.anchor = Some(index);
     }
 
     /// Coche toutes les vignettes de `from` à `to`, bornes comprises.
     pub(super) fn pick_range(&mut self, from: usize, to: usize) {
         let (first, last) = (from.min(to), from.max(to).min(self.ids.len().saturating_sub(1)));
-        self.picked.extend(self.ids.iter().skip(first).take(last + 1 - first));
-        self.pick_anchor = Some(from);
+        self.picks.picked.extend(self.ids.iter().skip(first).take(last + 1 - first));
+        self.picks.anchor = Some(from);
     }
 
     pub(super) fn clear_picks(&mut self, cx: &mut Context<Self>) {
-        self.picked.clear();
-        self.pick_anchor = None;
+        self.picks.picked.clear();
+        self.picks.anchor = None;
         cx.notify();
     }
 
     /// Demande confirmation avant de mettre à la corbeille les photos cochées
     /// ou, s'il n'y en a pas, celle sous le curseur.
     pub(super) fn ask_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<MediaId> = match self.picked.is_empty() {
-            true => self.ids.get(self.grid_cursor).copied().into_iter().collect(),
-            false => self.ids.iter().copied().filter(|id| self.picked.contains(id)).collect(),
+        let ids: Vec<MediaId> = match self.picks.picked.is_empty() {
+            true => self.ids.get(self.grid.cursor).copied().into_iter().collect(),
+            false => self.ids.iter().copied().filter(|id| self.picks.picked.contains(id)).collect(),
         };
         self.ask_trash_of(ids, window, cx);
     }
@@ -214,9 +214,9 @@ impl Gallery {
             // Le focus quitte le bouton cliqué : Entrée doit confirmer, pas le rejouer.
             match self.viewer.current() {
                 Some(_) => self.viewer.focus_root(window, cx),
-                None => self.grid_focus.focus(window, cx),
+                None => self.grid.focus.focus(window, cx),
             }
-            self.confirm_trash = Some(ids);
+            self.picks.confirm_trash = Some(ids);
             self.notice = None;
             cx.notify();
         }
@@ -240,13 +240,13 @@ impl Gallery {
             cx.stop_propagation();
             return true;
         }
-        if self.confirm_trash.is_none() {
+        if self.picks.confirm_trash.is_none() {
             return false;
         }
         match key {
             "enter" => self.trash_confirmed(cx),
             "escape" => {
-                self.confirm_trash = None;
+                self.picks.confirm_trash = None;
                 cx.notify();
             }
             _ => {}
@@ -257,7 +257,7 @@ impl Gallery {
 
     /// Met à la corbeille du système les photos de la demande en cours.
     fn trash_confirmed(&mut self, cx: &mut Context<Self>) {
-        let Some(ids) = self.confirm_trash.take() else { return };
+        let Some(ids) = self.picks.confirm_trash.take() else { return };
         self.notice = Some(format!("Mise à la corbeille de {}…", photos(ids.len())));
         cx.notify();
         let library = self.library.clone();
@@ -269,8 +269,8 @@ impl Gallery {
                 let next = next.copied().find(|id| !gone.contains(id));
                 this.show(next, cx);
             }
-            this.picked.retain(|id| !gone.contains(id));
-            this.pick_anchor = None;
+            this.picks.picked.retain(|id| !gone.contains(id));
+            this.picks.anchor = None;
             this.notice = match failure {
                 Some(err) => Some(format!("{} à la corbeille. Échec pour le reste : {err:#}", photos(gone.len()))),
                 None => Some(format!("{} à la corbeille, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
@@ -297,7 +297,7 @@ impl Gallery {
 
     /// Dans la barre du haut : nombre de photos cochées, corbeille, tout décocher.
     pub(super) fn render_picks(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.picked.is_empty() {
+        if self.picks.picked.is_empty() {
             return None;
         }
         Some(
@@ -308,7 +308,7 @@ impl Gallery {
                 .px_2()
                 .rounded_md()
                 .bg(rgb(0x262626))
-                .child(format!("{} cochée{} · un clic coche les autres", self.picked.len(), if self.picked.len() > 1 { "s" } else { "" }))
+                .child(format!("{} cochée{} · un clic coche les autres", self.picks.picked.len(), if self.picks.picked.len() > 1 { "s" } else { "" }))
                 .child(
                     icon_button("trash-picked", "trash-2", "Mettre les photos cochées à la corbeille (Suppr)")
                         .on_click(cx.listener(|this, _, window, cx| this.ask_trash(window, cx))),
@@ -392,7 +392,7 @@ impl Gallery {
         if let Some(question) = self.render_question(cx) {
             return Some(backdrop(question));
         }
-        let count = self.confirm_trash.as_ref()?.len();
+        let count = self.picks.confirm_trash.as_ref()?.len();
         let card = div()
             .id("confirm-trash")
             .occlude()
@@ -416,7 +416,7 @@ impl Gallery {
                     .justify_end()
                     .gap_2()
                     .child(action("trash-cancel", "Annuler (Échap)").on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_trash = None;
+                        this.picks.confirm_trash = None;
                         cx.notify();
                     })))
                     .child(

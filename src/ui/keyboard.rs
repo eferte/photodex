@@ -17,14 +17,14 @@ impl Gallery {
         // La visionneuse vient de se fermer : retour à la vignette qu'elle montrait.
         let closed = !viewer_open && self.viewer.has_focus(window, cx);
         if (lost && !viewer_open) || closed {
-            self.grid_focus.focus(window, cx);
+            self.grid.focus.focus(window, cx);
         } else if lost {
             // Le bouton qui avait le focus a disparu (diaporama lancé, fenêtre
             // refermée) : sans cela, plus aucune touche ne répondrait.
             self.viewer.focus_root(window, cx);
         }
-        self.grid_cursor = self.grid_cursor.min(self.ids.len().saturating_sub(1));
-        self.people_cursor = self.people_cursor.min(self.people.len().saturating_sub(1));
+        self.grid.cursor = self.grid.cursor.min(self.ids.len().saturating_sub(1));
+        self.people.cursor = self.people.cursor.min(self.people.list.len().saturating_sub(1));
     }
 
     /// Tab et Maj+Tab : élément suivant ou précédent, partout dans la fenêtre.
@@ -32,7 +32,7 @@ impl Gallery {
         // Échap referme les réglages, où que soit le focus.
         if event.keystroke.key == "escape" && self.settings.is_some() {
             self.toggle_settings(cx);
-            self.grid_focus.focus(window, cx);
+            self.grid.focus.focus(window, cx);
             return cx.stop_propagation();
         }
         if event.keystroke.key != "tab" {
@@ -40,7 +40,7 @@ impl Gallery {
         }
         // Une question est posée : Entrée ou Échap y répondent, Tab ne
         // promène pas le focus derrière elle.
-        if self.confirm.is_some() || self.confirm_trash.is_some() {
+        if self.confirm.is_some() || self.picks.confirm_trash.is_some() {
             return cx.stop_propagation();
         }
         if event.keystroke.modifiers.shift {
@@ -54,17 +54,17 @@ impl Gallery {
 
     /// Amène la vignette `index` sous le curseur et à l'écran.
     pub(super) fn point_at_cell(&mut self, index: usize) {
-        self.grid_cursor = index.min(self.ids.len().saturating_sub(1));
-        let columns = self.layout.0.max(1);
-        self.grid_scroll.scroll_to_item(self.grid_cursor / columns, ScrollStrategy::Nearest);
+        self.grid.cursor = index.min(self.ids.len().saturating_sub(1));
+        let columns = self.grid.layout.0.max(1);
+        self.grid.scroll.scroll_to_item(self.grid.cursor / columns, ScrollStrategy::Nearest);
     }
 
     pub(super) fn on_grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_key(&event.keystroke.key, cx) {
             return;
         }
-        let (columns, last) = (self.layout.0.max(1), self.ids.len().saturating_sub(1));
-        let cursor = self.grid_cursor;
+        let (columns, last) = (self.grid.layout.0.max(1), self.ids.len().saturating_sub(1));
+        let cursor = self.grid.cursor;
         let modifiers = event.keystroke.modifiers;
         let target = match event.keystroke.key.as_str() {
             // R : la personne dont on regarde les photos n'est pas sur celle-ci.
@@ -84,7 +84,7 @@ impl Gallery {
                 self.ask_trash(window, cx);
                 return cx.stop_propagation();
             }
-            "escape" if !self.picked.is_empty() => {
+            "escape" if !self.picks.picked.is_empty() => {
                 self.clear_picks(cx);
                 return cx.stop_propagation();
             }
@@ -119,43 +119,43 @@ impl Gallery {
             _ => return,
         };
         // Maj + flèche : la plage cochée s'étend jusqu'à la nouvelle position.
-        let anchor = self.pick_anchor.unwrap_or(cursor);
+        let anchor = self.picks.anchor.unwrap_or(cursor);
         self.point_at_cell(target);
         if modifiers.shift {
-            self.pick_range(anchor, self.grid_cursor);
+            self.pick_range(anchor, self.grid.cursor);
         }
         cx.stop_propagation();
         cx.notify();
     }
 
     pub(super) fn on_people_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let last = self.people.len().saturating_sub(1);
-        let cursor = self.people_cursor;
+        let last = self.people.list.len().saturating_sub(1);
+        let cursor = self.people.cursor;
         let target = match event.keystroke.key.as_str() {
             "left" => cursor.saturating_sub(1),
             "right" => cursor + 1,
             "home" => 0,
             "end" => last,
             "enter" | "space" => {
-                if let Some(person) = self.people.get(cursor) {
+                if let Some(person) = self.people.list.get(cursor) {
                     self.toggle_person(person.id, window, cx);
                     // Le champ du nom prend la main ; on la rend au bandeau
                     // pour continuer à parcourir.
-                    self.people_focus.focus(window, cx);
+                    self.people.focus.focus(window, cx);
                 }
                 return cx.stop_propagation();
             }
             "delete" | "backspace" => {
                 // Comme à la souris : seule la personne choisie peut être écartée.
-                if let Some(person) = self.people.get(cursor).filter(|person| self.selected == Some(person.id) || self.trash_view) {
+                if let Some(person) = self.people.list.get(cursor).filter(|person| self.people.selected == Some(person.id) || self.people.trash_view) {
                     self.trash_person(person.id, cx);
                 }
                 return cx.stop_propagation();
             }
             _ => return,
         };
-        self.people_cursor = target.min(last);
-        self.people_scroll.scroll_to_item(self.people_cursor);
+        self.people.cursor = target.min(last);
+        self.people.scroll.scroll_to_item(self.people.cursor);
         cx.stop_propagation();
         cx.notify();
     }

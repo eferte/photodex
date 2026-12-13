@@ -140,8 +140,8 @@ impl Gallery {
             let label = root.display().to_string();
             let removed = cx.background_spawn(async move { library.remove_root(&root) }).await;
             this.update(cx, |this, cx| {
-                this.selected = None;
-                this.results = None;
+                this.people.selected = None;
+                this.search.results = None;
                 let note = removed
                     .map(|()| format!("{label} retiré de l'index. Les fichiers ne sont pas touchés."));
                 this.settings_changed(note, cx);

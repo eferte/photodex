@@ -39,19 +39,19 @@ impl Gallery {
         let scope = if self.scope == scope { Scope::All } else { scope };
         self.scope = scope;
         self.marks.clear();
-        self.search.text.clear();
+        self.search.input.text.clear();
         self.clear_picks(cx);
-        self.search_id += 1;
-        self.results = None;
-        self.searching = scope != Scope::All;
-        self.grid_cursor = 0;
+        self.search.run += 1;
+        self.search.results = None;
+        self.search.searching = scope != Scope::All;
+        self.grid.cursor = 0;
         if !matches!(scope, Scope::Bursts | Scope::Failed | Scope::Similar(_)) {
             // Favoris et albums se lisent d'un trait dans le catalogue.
-            self.searching = false;
+            self.search.searching = false;
             return self.reload(cx);
         }
         cx.notify();
-        let (library, search_id) = (self.library.clone(), self.search_id);
+        let (library, search_id) = (self.library.clone(), self.search.run);
         Self::background(cx, move || {
                 anyhow::Ok(match scope {
                     Scope::Bursts => library.bursts()?,
@@ -59,16 +59,16 @@ impl Gallery {
                     _ => vec![library.failed_shots()?],
                 })
         }, move |this, found, cx| {
-            if this.search_id != search_id {
+            if this.search.run != search_id {
                 return;
             }
-            this.searching = false;
+            this.search.searching = false;
             match found {
                 Ok(groups) => {
                     if scope == Scope::Bursts {
                         this.marks = marks(&groups);
                     }
-                    this.results = Some(groups.concat());
+                    this.search.results = Some(groups.concat());
                 }
                 Err(err) => this.notice = Some(super::words::said(&err)),
             }
@@ -88,9 +88,9 @@ impl Gallery {
 
     /// Photos visées par une commande : celles cochées, sinon celle sous le curseur.
     fn aimed(&self) -> Vec<MediaId> {
-        match self.picked.is_empty() {
-            true => self.ids.get(self.grid_cursor).copied().into_iter().collect(),
-            false => self.picked.iter().copied().collect(),
+        match self.picks.picked.is_empty() {
+            true => self.ids.get(self.grid.cursor).copied().into_iter().collect(),
+            false => self.picks.picked.iter().copied().collect(),
         }
     }
 
@@ -109,11 +109,11 @@ impl Gallery {
 
     /// Clic sur un album : y range les photos cochées, sinon le montre.
     fn click_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
-        if self.picked.is_empty() || self.scope == Scope::Album(album) {
+        if self.picks.picked.is_empty() || self.scope == Scope::Album(album) {
             return self.set_scope(Scope::Album(album), cx);
         }
-        let ids: Vec<MediaId> = self.picked.iter().copied().collect();
-        let name = self.albums.iter().find(|known| known.id == album).map(|album| album.name.clone()).unwrap_or_default();
+        let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
+        let name = self.albums.list.iter().find(|known| known.id == album).map(|album| album.name.clone()).unwrap_or_default();
         self.notice = Some(match self.catalog.set_in_album(album, &ids, true) {
             Ok(()) => format!("{} dans l'album « {name} ».", super::words::count(ids.len(), "photo rangée")),
             Err(err) => super::words::said(&err),
@@ -123,24 +123,24 @@ impl Gallery {
     }
 
     fn on_album_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match self.album_name.on_key(event, cx) {
+        match self.albums.name.on_key(event, cx) {
             KeyOutcome::Submitted => {
-                let ids: Vec<MediaId> = self.picked.iter().copied().collect();
-                let created = self.catalog.create_album(&self.album_name.text);
+                let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
+                let created = self.catalog.create_album(&self.albums.name.text);
                 match created.and_then(|album| self.catalog.set_in_album(album, &ids, true).map(|()| album)) {
                     Ok(album) => {
-                        self.naming_album = false;
-                        self.album_name.text.clear();
+                        self.albums.naming = false;
+                        self.albums.name.text.clear();
                         self.scope = Scope::All;
                         self.set_scope(Scope::Album(album), cx);
-                        self.grid_focus.focus(window, cx);
+                        self.grid.focus.focus(window, cx);
                     }
                     Err(err) => self.notice = Some(super::words::said(&err)),
                 }
             }
             KeyOutcome::Cancelled => {
-                self.naming_album = false;
-                self.grid_focus.focus(window, cx);
+                self.albums.naming = false;
+                self.grid.focus.focus(window, cx);
             }
             KeyOutcome::Edited => {}
             KeyOutcome::Ignored => return,
@@ -151,7 +151,7 @@ impl Gallery {
 
     /// Retire de l'album affiché les photos cochées.
     fn leave_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
-        let ids: Vec<MediaId> = self.picked.iter().copied().collect();
+        let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
         if let Err(err) = self.catalog.set_in_album(album, &ids, false) {
             self.notice = Some(super::words::said(&err));
         }
@@ -169,11 +169,11 @@ impl Gallery {
 
     /// Bandeau des albums : un bouton par album, puis de quoi en créer un.
     pub(super) fn render_albums(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.albums_open {
+        if !self.albums.open {
             return None;
         }
-        let picked = self.picked.len();
-        let albums = self.albums.clone().into_iter().enumerate().map(|(i, album)| {
+        let picked = self.picks.picked.len();
+        let albums = self.albums.list.clone().into_iter().enumerate().map(|(i, album)| {
             let id = album.id;
             tag(("album", i), format!("{} ({})", album.name, album.count), self.scope == Scope::Album(id))
                 .on_click(cx.listener(move |this, _, _, cx| this.click_album(id, cx)))
@@ -182,7 +182,7 @@ impl Gallery {
             Scope::Album(album) => Some(album),
             _ => None,
         };
-        let hint = match (self.albums.is_empty(), picked) {
+        let hint = match (self.albums.list.is_empty(), picked) {
             (true, 0) => "Aucun album : cochez des photos, puis créez-en un.",
             (_, 0) => "Cliquez sur un album pour le voir.",
             _ => "Cliquez sur un album pour y ranger les photos cochées.",
@@ -197,14 +197,15 @@ impl Gallery {
                 .pb_2()
                 .child(icon("folder").text_color(rgb(0x909090)))
                 .children(albums)
-                .child(match self.naming_album {
+                .child(match self.albums.naming {
                     true => self
-                        .album_name
+                        .albums
+                        .name
                         .render("album-name", "Nom de l'album", window)
                         .on_key_down(cx.listener(Self::on_album_key)),
                     false => tag(("album-new", 0), "Nouvel album…".into(), false).on_click(cx.listener(|this, _, window, cx| {
-                        this.naming_album = true;
-                        this.album_name.focus(window, cx);
+                        this.albums.naming = true;
+                        this.albums.name.focus(window, cx);
                         cx.notify();
                     })),
                 })
@@ -223,7 +224,7 @@ impl Gallery {
     /// Coche, dans chaque rafale, toutes les photos sauf la meilleure.
     fn pick_spares(&mut self, cx: &mut Context<Self>) {
         let spares = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| !mark.best));
-        self.picked = spares.copied().collect();
+        self.picks.picked = spares.copied().collect();
         cx.notify();
     }
 
@@ -245,15 +246,15 @@ impl Gallery {
             .child(button("scope-favourites", "star", "Favoris (touche F pour en ajouter)", Scope::Favourites, self.scope == Scope::Favourites))
             .child(
                 icon_button("albums", "folder", "Albums")
-                    .when(self.albums_open, |button| button.bg(rgb(ACTIVE)))
+                    .when(self.albums.open, |button| button.bg(rgb(ACTIVE)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.albums_open = !this.albums_open;
+                        this.albums.open = !this.albums.open;
                         cx.notify();
                     })),
             )
             .child(
                 icon_button("events", "calendar", "Événements : photos prises dans la foulée")
-                    .when(self.events_open, |button| button.bg(rgb(ACTIVE)))
+                    .when(self.timeline.open, |button| button.bg(rgb(ACTIVE)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_events(cx))),
             )
             .child(super::icons::separator())
@@ -263,7 +264,7 @@ impl Gallery {
 
     /// Sous la barre du haut : ce que le tri en cours montre, et quoi en faire.
     pub(super) fn render_scope_hint(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.searching {
+        if self.search.searching {
             return None;
         }
         let hint = match self.scope {

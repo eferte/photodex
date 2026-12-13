@@ -47,13 +47,52 @@ pub struct Gallery {
     catalog: Box<dyn Catalog>,
     /// Médias affichés, dans l'ordre de la grille.
     ids: Vec<MediaId>,
+    thumbs: ThumbCache,
+    progress: Progress,
+    grid: Grid,
+    people: People,
+    search: Search,
+    picks: Picks,
+    albums: Albums,
+    timeline: Timeline,
+    viewer: viewer::Viewer,
+    /// Panneau de réglages, quand il est ouvert.
+    settings: Option<settings::Settings>,
+    /// État des modèles d'IA, pour le bandeau de téléchargement et les réglages.
+    packs: Vec<ModelPack>,
+    /// Fenêtre de choix d'un modèle, quand une fonction en demande un.
+    chooser: Option<chooser::Chooser>,
+    /// Question posée avant un geste qui ferait perdre quelque chose.
+    confirm: Option<selection::Confirm>,
+    /// Dernier message à lire en haut de la fenêtre.
+    notice: Option<String>,
+    /// Tri en cours de la grille, et place de chaque photo dans les rafales.
+    scope: scope::Scope,
+    marks: std::collections::HashMap<MediaId, scope::Mark>,
+    favourites: HashSet<MediaId>,
+    /// Défilement des fenêtres par-dessus (réglages, choix d'un modèle), du
+    /// panneau d'informations et du panneau de retouche.
+    dialog_scroll: gpui::ScrollHandle,
+    info_scroll: gpui::ScrollHandle,
+    editor_scroll: gpui::ScrollHandle,
+}
+
+/// Zone des vignettes : une seule étape de tabulation, les flèches y
+/// déplacent le curseur.
+struct Grid {
+    focus: FocusHandle,
+    /// Rang, dans `ids`, de la vignette sous le curseur du clavier.
+    cursor: usize,
+    scroll: UniformListScrollHandle,
     /// Colonnes choisies par l'utilisateur ; `None` = selon la largeur de la fenêtre.
     columns: Option<usize>,
     /// Colonnes et côté des vignettes au dernier rendu.
     layout: (usize, Pixels),
-    thumbs: ThumbCache,
-    progress: Progress,
-    people: Vec<Person>,
+}
+
+/// Bandeau des personnes ; au clavier, même principe que la zone des vignettes.
+struct People {
+    list: Vec<Person>,
     /// Vrai quand le bandeau montre la corbeille des personnes.
     trash_view: bool,
     /// Nombre de personnes dans la corbeille.
@@ -68,63 +107,53 @@ pub struct Gallery {
     name: TextInput,
     /// Groupes qui ressemblent à la personne sélectionnée, à fusionner d'un clic.
     lookalikes: Vec<PersonId>,
-    search: TextInput,
+    focus: FocusHandle,
+    cursor: usize,
+    scroll: ScrollHandle,
+}
+
+struct Search {
+    input: TextInput,
     /// Résultats de la recherche en cours, les meilleurs d'abord.
     results: Option<Vec<MediaId>>,
     /// Numéro de la dernière recherche lancée, pour ignorer les réponses périmées.
-    search_id: u64,
+    run: u64,
     /// Vrai tant que la dernière recherche n'a pas répondu.
     searching: bool,
-    viewer: viewer::Viewer,
-    /// Panneau de réglages, quand il est ouvert.
-    settings: Option<settings::Settings>,
-    /// État des modèles d'IA, pour le bandeau de téléchargement et les réglages.
-    packs: Vec<ModelPack>,
-    /// Fenêtre de choix d'un modèle, quand une fonction en demande un.
-    chooser: Option<chooser::Chooser>,
-    /// Zone des vignettes : une seule étape de tabulation, les flèches y
-    /// déplacent le curseur.
-    grid_focus: FocusHandle,
-    /// Rang, dans `ids`, de la vignette sous le curseur du clavier.
-    grid_cursor: usize,
-    grid_scroll: UniformListScrollHandle,
-    /// Bandeau des personnes : même principe que la zone des vignettes.
-    people_focus: FocusHandle,
-    people_cursor: usize,
-    people_scroll: ScrollHandle,
-    /// Photos cochées dans la grille, et point de départ d'une plage.
+}
+
+/// Photos cochées dans la grille.
+struct Picks {
     picked: HashSet<MediaId>,
-    pick_anchor: Option<usize>,
+    /// Point de départ d'une plage cochée avec Maj.
+    anchor: Option<usize>,
     /// Photos dont la mise à la corbeille attend confirmation.
     confirm_trash: Option<Vec<MediaId>>,
-    /// Autre question posée avant un geste qui ferait perdre quelque chose.
-    confirm: Option<selection::Confirm>,
-    /// Dernier message de la corbeille.
-    notice: Option<String>,
-    /// Tri en cours de la grille, et place de chaque photo dans les rafales.
-    scope: scope::Scope,
-    marks: std::collections::HashMap<MediaId, scope::Mark>,
-    favourites: HashSet<MediaId>,
-    albums: Vec<crate::domain::Album>,
+}
+
+struct Albums {
+    list: Vec<crate::domain::Album>,
     /// Vrai quand le bandeau des albums est déplié.
-    albums_open: bool,
-    /// Défilement des fenêtres par-dessus (réglages, choix d'un modèle) et du panneau d'informations.
-    dialog_scroll: gpui::ScrollHandle,
-    info_scroll: gpui::ScrollHandle,
-    editor_scroll: gpui::ScrollHandle,
-    events_scroll: gpui::ScrollHandle,
+    open: bool,
     /// Nom de l'album en cours de création.
-    album_name: TextInput,
-    naming_album: bool,
-    /// Date de prise de vue de chaque photo, mois de la frise, et rang de la
-    /// première photo de chaque mois avec son étiquette.
+    name: TextInput,
+    naming: bool,
+}
+
+/// Frise des mois et liste des événements.
+struct Timeline {
+    /// Date de prise de vue de chaque photo.
     dates: std::collections::HashMap<MediaId, String>,
     months: Vec<crate::domain::timeline::Month>,
+    /// Rang de la première photo de chaque mois, avec son étiquette.
     month_starts: std::collections::HashMap<usize, String>,
     events: Vec<crate::domain::timeline::Event>,
     event_names: std::collections::HashMap<i64, String>,
-    events_open: bool,
-    event_name: TextInput,
+    /// Vrai quand la liste des événements est dépliée.
+    open: bool,
+    /// Nom de l'événement en cours de renommage.
+    name: TextInput,
+    scroll: gpui::ScrollHandle,
 }
 
 impl Gallery {
@@ -151,56 +180,54 @@ impl Gallery {
             library,
             catalog,
             ids: Vec::new(),
-            columns,
-            layout: (1, px(AUTO_CELL)),
             thumbs: ThumbCache::default(),
             progress: Progress::default(),
-            people: Vec::new(),
-            trash_view: false,
-            trashed: 0,
-            undoable: 0,
-            hovered: None,
-            portraits: ThumbCache::default(),
-            selected: None,
-            name: TextInput::new(cx),
-            lookalikes: Vec::new(),
-            search: TextInput::new(cx),
-            results: None,
-            search_id: 0,
-            searching: false,
+            grid: Grid {
+                focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                cursor: 0,
+                scroll: UniformListScrollHandle::new(),
+                columns,
+                layout: (1, px(AUTO_CELL)),
+            },
+            people: People {
+                list: Vec::new(),
+                trash_view: false,
+                trashed: 0,
+                undoable: 0,
+                hovered: None,
+                portraits: ThumbCache::default(),
+                selected: None,
+                name: TextInput::new(cx),
+                lookalikes: Vec::new(),
+                focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                cursor: 0,
+                scroll: ScrollHandle::new(),
+            },
+            search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
+            picks: Picks { picked: HashSet::new(), anchor: None, confirm_trash: None },
+            albums: Albums { list: Vec::new(), open: false, name: TextInput::new(cx), naming: false },
+            timeline: Timeline {
+                dates: Default::default(),
+                months: Vec::new(),
+                month_starts: Default::default(),
+                events: Vec::new(),
+                event_names: Default::default(),
+                open: false,
+                name: TextInput::new(cx),
+                scroll: gpui::ScrollHandle::new(),
+            },
             viewer: viewer::Viewer::new(cx),
             settings: None,
             packs: Vec::new(),
             chooser: None,
-            grid_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            grid_cursor: 0,
-            grid_scroll: UniformListScrollHandle::new(),
-            people_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            people_cursor: 0,
-            people_scroll: ScrollHandle::new(),
-            picked: HashSet::new(),
-            pick_anchor: None,
-            confirm_trash: None,
             confirm: None,
             notice: None,
             scope: scope::Scope::All,
             marks: Default::default(),
             favourites: HashSet::new(),
-            albums: Vec::new(),
-            albums_open: false,
             dialog_scroll: gpui::ScrollHandle::new(),
             info_scroll: gpui::ScrollHandle::new(),
             editor_scroll: gpui::ScrollHandle::new(),
-            events_scroll: gpui::ScrollHandle::new(),
-            album_name: TextInput::new(cx),
-            naming_album: false,
-            dates: Default::default(),
-            months: Vec::new(),
-            month_starts: Default::default(),
-            events: Vec::new(),
-            event_names: Default::default(),
-            events_open: false,
-            event_name: TextInput::new(cx),
         };
         this.reload(cx);
         Ok(this)
@@ -228,13 +255,13 @@ impl Gallery {
     /// Relit dans le catalogue ce que l'écran affiche.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.reload_events();
-        let listed = self.catalog.media_ids(self.selected).unwrap_or_default();
+        let listed = self.catalog.media_ids(self.people.selected).unwrap_or_default();
         if let Some(scoped) = self.scoped() {
-            self.results = Some(scoped);
+            self.search.results = Some(scoped);
         }
         self.favourites = self.catalog.favourites().unwrap_or_default().into_iter().collect();
-        self.albums = self.catalog.albums().unwrap_or_default();
-        self.ids = match &self.results {
+        self.albums.list = self.catalog.albums().unwrap_or_default();
+        self.ids = match &self.search.results {
             // Les résultats gardent leur ordre de pertinence.
             Some(results) => {
                 let listed: HashSet<MediaId> = listed.into_iter().collect();
@@ -244,10 +271,10 @@ impl Gallery {
         };
         self.reload_months();
         let trash = self.catalog.people(true).unwrap_or_default();
-        self.trashed = trash.len();
-        self.undoable = self.catalog.undoable_merges().unwrap_or(0);
-        self.people =
-            if self.trash_view { trash } else { self.catalog.people(false).unwrap_or_default() };
+        self.people.trashed = trash.len();
+        self.people.undoable = self.catalog.undoable_merges().unwrap_or(0);
+        self.people.list =
+            if self.people.trash_view { trash } else { self.catalog.people(false).unwrap_or_default() };
         cx.notify();
     }
 
@@ -267,8 +294,8 @@ impl Gallery {
     }
 
     fn change_columns(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let columns = self.layout.0.saturating_add_signed(delta).clamp(1, MAX_COLUMNS);
-        self.columns = Some(columns);
+        let columns = self.grid.layout.0.saturating_add_signed(delta).clamp(1, MAX_COLUMNS);
+        self.grid.columns = Some(columns);
         if let Err(err) = self.catalog.set_setting(COLUMNS_SETTING, &columns.to_string()) {
             self.report("L'enregistrement du réglage", &err);
         }
@@ -276,10 +303,10 @@ impl Gallery {
     }
 
     fn on_search_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match self.search.on_key(event, cx) {
+        match self.search.input.on_key(event, cx) {
             KeyOutcome::Submitted => self.run_search(cx),
             KeyOutcome::Cancelled => {
-                self.search.text.clear();
+                self.search.input.text.clear();
                 self.run_search(cx);
             }
             KeyOutcome::Edited => cx.notify(),
@@ -289,28 +316,28 @@ impl Gallery {
 
     /// Lance la recherche en arrière-plan ; une requête vide revient à tout afficher.
     fn run_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.text.trim().to_string();
-        self.search_id += 1;
-        self.searching = !query.is_empty();
+        let query = self.search.input.text.trim().to_string();
+        self.search.run += 1;
+        self.search.searching = !query.is_empty();
         self.scope = scope::Scope::All;
         self.marks.clear();
         // Des coches sur des photos qu'on ne voit plus seraient un piège.
-        self.picked.clear();
+        self.picks.picked.clear();
         if query.is_empty() {
-            self.results = None;
+            self.search.results = None;
             self.reload(cx);
             return;
         }
         cx.notify();
-        let (library, search_id) = (self.library.clone(), self.search_id);
+        let (library, search_id) = (self.library.clone(), self.search.run);
         Self::background(cx, move || library.search(&query), move |this, found, cx| {
             // Une recherche plus récente a pu être lancée entre-temps.
-            if this.search_id != search_id {
+            if this.search.run != search_id {
                 return;
             }
-            this.searching = false;
+            this.search.searching = false;
             match found {
-                Ok(results) => this.results = Some(results),
+                Ok(results) => this.search.results = Some(results),
                 Err(err) => this.report("La recherche", &err),
             }
             this.reload(cx);
@@ -320,19 +347,19 @@ impl Gallery {
     /// Indicateur affiché par-dessus la grille pendant une recherche.
     fn render_searching(&self) -> Option<impl IntoElement + use<>> {
         let label = match self.scope {
-            scope::Scope::All => format!("Recherche de « {} »…", self.search.text.trim()),
+            scope::Scope::All => format!("Recherche de « {} »…", self.search.input.text.trim()),
             scope::Scope::Bursts => "Recherche des rafales…".to_string(),
             scope::Scope::Similar(_) => "Recherche des photos qui ressemblent…".to_string(),
             scope::Scope::Failed => "Recherche des photos ratées…".to_string(),
             _ => String::new(),
         };
-        self.searching.then(|| icons::busy_overlay(label, None))
+        self.search.searching.then(|| icons::busy_overlay(label, None))
     }
 
     fn cache(&mut self, source: Source) -> &mut ThumbCache {
         match source {
             Source::Media => &mut self.thumbs,
-            Source::Face => &mut self.portraits,
+            Source::Face => &mut self.people.portraits,
         }
     }
 
@@ -355,7 +382,7 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::Div> {
-        let (cols, cell) = self.layout;
+        let (cols, cell) = self.grid.layout;
         let visible: Vec<MediaId> =
             self.ids.iter().skip(rows.start * cols).take(rows.len() * cols).copied().collect();
         for image in self.thumbs.evict(&visible) {
@@ -364,7 +391,7 @@ impl Gallery {
         self.request_images(Source::Media, &visible, cx);
 
         // Le curseur du clavier n'est montré que si la zone a le focus.
-        let cursor = self.grid_focus.is_focused(window).then_some(self.grid_cursor);
+        let cursor = self.grid.focus.is_focused(window).then_some(self.grid.cursor);
         let first = rows.start * cols;
         visible
             .chunks(cols)
@@ -400,7 +427,7 @@ impl Gallery {
                             }
                             said
                         })
-                        .aria_selected(self.picked.contains(&id))
+                        .aria_selected(self.picks.picked.contains(&id))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.click_cell(index, id, event.modifiers(), window, cx);
                         }))
@@ -414,10 +441,10 @@ impl Gallery {
                             ),
                             None => frame,
                         })
-                        .children(self.picked.contains(&id).then(Self::pick_badge))
+                        .children(self.picks.picked.contains(&id).then(Self::pick_badge))
                         .children(mark.is_some_and(|mark| mark.best).then(Self::best_badge))
                         .children(self.favourites.contains(&id).then(Self::favourite_badge))
-                        .children(self.month_starts.get(&index).cloned().map(Self::month_badge))
+                        .children(self.timeline.month_starts.get(&index).cloned().map(Self::month_badge))
                         .child(self.cell_band(index, id, group, cx))
                 }))
             })
@@ -427,19 +454,19 @@ impl Gallery {
     /// Ce qu'on lit à la place de la grille quand elle est vide : l'accueil
     /// au premier lancement, ou l'absence de résultat d'une recherche.
     fn render_empty(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.ids.is_empty() || self.searching {
+        if !self.ids.is_empty() || self.search.searching {
             return None;
         }
         let centred = || div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap_3().p_6();
-        let query = self.search.text.trim();
-        if self.results.is_some() && self.scope == scope::Scope::All && !query.is_empty() {
+        let query = self.search.input.text.trim();
+        if self.search.results.is_some() && self.scope == scope::Scope::All && !query.is_empty() {
             return Some(
                 centred()
                     .child(div().text_lg().child(format!("Aucune photo ne correspond à « {query} ».")))
                     .child(div().text_color(rgb(0x909090)).child("Essayez d'autres mots, ou Échap dans le champ pour revoir toutes les photos.")),
             );
         }
-        if self.results.is_some() || self.scope != scope::Scope::All || self.selected.is_some() || self.progress.active > 0 {
+        if self.search.results.is_some() || self.scope != scope::Scope::All || self.people.selected.is_some() || self.progress.active > 0 {
             return None;
         }
         Some(
@@ -473,7 +500,7 @@ impl Gallery {
 
     fn status(&self) -> String {
         let Progress { todo, done, active } = self.progress;
-        let count = match (&self.results, self.ids.len()) {
+        let count = match (&self.search.results, self.ids.len()) {
             (Some(_), n) if self.scope == scope::Scope::All => words::count(n, "résultat"),
             (_, n) => words::count(n, "photo"),
         };
@@ -481,7 +508,7 @@ impl Gallery {
     }
 
     fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let columns = self.layout.0;
+        let columns = self.grid.layout.0;
         div()
             .flex()
             .items_center()
@@ -498,7 +525,7 @@ impl Gallery {
             .child(icons::separator())
             .child(icons::icon("search").text_color(rgb(0x909090)))
             .child(
-                self.search
+                self.search.input
                     .render("search", "Rechercher : montagne, Paulette à la mer…", window)
                     .on_key_down(cx.listener(Self::on_search_key)),
             )
@@ -530,10 +557,11 @@ impl Render for Gallery {
         // Les vignettes se partagent toute la largeur de la fenêtre.
         let width = window.viewport_size().width - px(self.side_width());
         let cols = self
+            .grid
             .columns
             .unwrap_or(((width / px(AUTO_CELL)) as usize).max(1))
             .clamp(1, MAX_COLUMNS);
-        self.layout = (cols, width / cols as f32);
+        self.grid.layout = (cols, width / cols as f32);
         let row_count = self.ids.len().div_ceil(cols);
 
         self.keep_focus(window, cx);
@@ -572,10 +600,10 @@ impl Render for Gallery {
             .children(self.render_filter_hint())
             .children(self.render_albums(window, cx))
             .children(self.render_scope_hint(cx))
-            .child(div().flex().flex_1().min_h_0().children(self.render_events(window, cx).map(|events| scroll::barred(events, &self.events_scroll))).child(
+            .child(div().flex().flex_1().min_h_0().children(self.render_events(window, cx).map(|events| scroll::barred(events, &self.timeline.scroll))).child(
                 div()
                     .id("grid-zone")
-                    .track_focus(&self.grid_focus)
+                    .track_focus(&self.grid.focus)
                     .on_key_down(cx.listener(Self::on_grid_key))
                     .role(gpui::Role::Grid)
                     .aria_label("Photos")
@@ -584,7 +612,7 @@ impl Render for Gallery {
                     .min_h_0()
                     .child(
                         uniform_list("grid", row_count, cx.processor(Self::render_rows))
-                            .track_scroll(&self.grid_scroll)
+                            .track_scroll(&self.grid.scroll)
                             .size_full(),
                     )
                     .children(self.render_empty(cx))

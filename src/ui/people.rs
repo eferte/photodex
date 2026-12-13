@@ -17,15 +17,16 @@ const ENLARGED: f32 = 224.0;
 impl Gallery {
     /// Sélectionne la personne, ou la désélectionne si elle l'était déjà.
     pub(super) fn toggle_person(&mut self, id: PersonId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = (self.selected != Some(id)).then_some(id);
-        self.name.text = self
+        self.people.selected = (self.people.selected != Some(id)).then_some(id);
+        self.people.name.text = self
             .people
+            .list
             .iter()
-            .find(|person| Some(person.id) == self.selected)
+            .find(|person| Some(person.id) == self.people.selected)
             .and_then(|person| person.name.clone())
             .unwrap_or_default();
-        if self.selected.is_some() && !self.trash_view {
-            self.name.focus(window, cx);
+        if self.people.selected.is_some() && !self.people.trash_view {
+            self.people.name.focus(window, cx);
         }
         self.find_lookalikes();
         self.reload(cx);
@@ -33,7 +34,8 @@ impl Gallery {
 
     /// Cherche les groupes qui ressemblent à la personne sélectionnée.
     fn find_lookalikes(&mut self) {
-        self.lookalikes = self
+        self.people.lookalikes = self
+            .people
             .selected
             .and_then(|person| self.library.similar_people(person).ok())
             .unwrap_or_default();
@@ -41,7 +43,7 @@ impl Gallery {
 
     /// Confirme que `other` est la personne sélectionnée : les deux groupes fusionnent.
     fn merge_into_selected(&mut self, other: PersonId, cx: &mut Context<Self>) {
-        let Some(selected) = self.selected else { return };
+        let Some(selected) = self.people.selected else { return };
         if let Err(err) = self.catalog.merge_persons(other, selected, true) {
             self.report("La fusion", &err);
         }
@@ -51,15 +53,15 @@ impl Gallery {
 
     /// Met la personne à la corbeille, ou l'en ressort si on regarde la corbeille.
     pub(super) fn trash_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
-        if let Err(err) = self.catalog.trash_person(id, !self.trash_view) {
+        if let Err(err) = self.catalog.trash_person(id, !self.people.trash_view) {
             self.report("La mise à l'écart de la personne", &err);
-        } else if !self.trash_view {
+        } else if !self.people.trash_view {
             self.notice = Some(
                 "Cette personne n'est plus proposée ; ses photos ne sont pas touchées. Pour la retrouver : « Corbeille » à droite des personnes, puis ↩ sur son portrait.".into(),
             );
         }
-        if self.selected == Some(id) {
-            self.selected = None;
+        if self.people.selected == Some(id) {
+            self.people.selected = None;
         }
         self.find_lookalikes();
         self.reload(cx);
@@ -68,11 +70,11 @@ impl Gallery {
     /// Personne sur laquelle la grille est filtrée : celle du bandeau, sinon
     /// celle dont le prénom est seul dans la recherche.
     pub(super) fn filtered_person(&self) -> Option<&crate::domain::Person> {
-        let query = self.search.text.trim().to_lowercase();
-        self.people.iter().find(|person| {
-            Some(person.id) == self.selected
-                || (self.selected.is_none()
-                    && self.results.is_some()
+        let query = self.search.input.text.trim().to_lowercase();
+        self.people.list.iter().find(|person| {
+            Some(person.id) == self.people.selected
+                || (self.people.selected.is_none()
+                    && self.search.results.is_some()
                     && person.name.as_ref().is_some_and(|name| name.to_lowercase() == query))
         })
     }
@@ -89,7 +91,7 @@ impl Gallery {
                 ));
             }
         }
-        if let Some(results) = &mut self.results {
+        if let Some(results) = &mut self.search.results {
             results.retain(|id| *id != media);
         }
         self.reload(cx);
@@ -106,10 +108,10 @@ impl Gallery {
     /// Annule la dernière fusion et sélectionne la personne qui réapparaît.
     fn undo_merge(&mut self, cx: &mut Context<Self>) {
         match self.catalog.undo_merge() {
-            Ok(restored) => self.selected = restored.filter(|_| !self.trash_view),
+            Ok(restored) => self.people.selected = restored.filter(|_| !self.people.trash_view),
             Err(err) => self.report("L'annulation", &err),
         }
-        self.name.text.clear();
+        self.people.name.text.clear();
         self.find_lookalikes();
         self.reload(cx);
     }
@@ -117,16 +119,16 @@ impl Gallery {
     /// Suit le portrait survolé, pour le montrer en grand.
     fn hover_portrait(&mut self, face: i64, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
-            self.hovered = Some(face);
-        } else if self.hovered == Some(face) {
-            self.hovered = None;
+            self.people.hovered = Some(face);
+        } else if self.people.hovered == Some(face) {
+            self.people.hovered = None;
         }
         cx.notify();
     }
 
     /// Portrait survolé, agrandi à côté de la souris.
     pub(super) fn render_enlarged(&self, window: &Window) -> Option<impl IntoElement + use<>> {
-        let image = self.portraits.get(self.hovered?)?.clone();
+        let image = self.people.portraits.get(self.people.hovered?)?.clone();
         let (mouse, viewport) = (window.mouse_position(), window.viewport_size());
         let left = (f32::from(mouse.x) + 16.0).min(f32::from(viewport.width) - ENLARGED - 8.0);
         let top = (f32::from(mouse.y) + 24.0).min(f32::from(viewport.height) - ENLARGED - 8.0);
@@ -145,14 +147,14 @@ impl Gallery {
     }
 
     fn toggle_trash_view(&mut self, cx: &mut Context<Self>) {
-        self.trash_view = !self.trash_view;
-        self.selected = None;
-        self.lookalikes.clear();
+        self.people.trash_view = !self.people.trash_view;
+        self.people.selected = None;
+        self.people.lookalikes.clear();
         self.reload(cx);
     }
 
     fn on_name_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match self.name.on_key(event, cx) {
+        match self.people.name.on_key(event, cx) {
             KeyOutcome::Submitted => self.commit_name(cx),
             KeyOutcome::Edited => cx.notify(),
             KeyOutcome::Cancelled | KeyOutcome::Ignored => {}
@@ -160,10 +162,10 @@ impl Gallery {
     }
 
     fn commit_name(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected else { return };
-        match self.catalog.name_person(id, &self.name.text) {
+        let Some(id) = self.people.selected else { return };
+        match self.catalog.name_person(id, &self.people.name.text) {
             // Si le nom existait déjà, les deux personnes ont été fusionnées.
-            Ok(kept) => self.selected = Some(kept),
+            Ok(kept) => self.people.selected = Some(kept),
             Err(err) => self.report("L'enregistrement du nom", &err),
         }
         self.find_lookalikes();
@@ -171,22 +173,23 @@ impl Gallery {
     }
 
     pub(super) fn render_people(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if self.people.is_empty() && self.trashed == 0 && !self.trash_view {
+        if self.people.list.is_empty() && self.people.trashed == 0 && !self.people.trash_view {
             return None;
         }
-        let covers: Vec<i64> = self.people.iter().map(|person| person.cover).collect();
+        let covers: Vec<i64> = self.people.list.iter().map(|person| person.cover).collect();
         self.request_images(Source::Face, &covers, cx);
 
         // Le curseur du clavier n'est montré que si le bandeau a le focus.
-        let cursor = self.people_focus.is_focused(window).then_some(self.people_cursor);
+        let cursor = self.people.focus.is_focused(window).then_some(self.people.cursor);
         let chips: Vec<_> = self
             .people
+            .list
             .iter()
             .enumerate()
             .map(|(index, person)| {
                 let (id, cover) = (person.id, person.cover);
                 let portrait = div().size(px(PORTRAIT)).rounded_full().overflow_hidden();
-                let portrait = match self.portraits.get(person.cover) {
+                let portrait = match self.people.portraits.get(person.cover) {
                     Some(image) => {
                         portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
                     }
@@ -194,7 +197,7 @@ impl Gallery {
                 };
                 // Au survol, une pastille dans le coin du portrait : poubelle pour ne
                 // plus proposer la personne, flèche pour la ressortir de la corbeille.
-                let corner = (self.hovered == Some(cover)).then(|| {
+                let corner = (self.people.hovered == Some(cover)).then(|| {
                     let white = rgb(0xffffff);
                     // Poubelle dessinée : poignée, couvercle, cuve.
                     let bin = div()
@@ -204,7 +207,7 @@ impl Gallery {
                         .child(div().w(px(5.0)).h(px(2.0)).bg(white))
                         .child(div().w(px(13.0)).h(px(2.0)).bg(white))
                         .child(div().mt(px(1.0)).w(px(9.0)).h(px(9.0)).rounded_b_sm().bg(white));
-                    let (resting, lit) = if self.trash_view {
+                    let (resting, lit) = if self.people.trash_view {
                         (rgb(0x2f8f4f), rgb(0x3fae62))
                     } else {
                         (rgb(0xd03030), rgb(0xf04040))
@@ -224,7 +227,7 @@ impl Gallery {
                         .bg(resting)
                         .hover(move |style| style.bg(lit))
                         .text_color(white)
-                        .map(|corner| if self.trash_view { corner.child("↩") } else { corner.child(bin) })
+                        .map(|corner| if self.people.trash_view { corner.child("↩") } else { corner.child(bin) })
                         // Au clic enfoncé, pour que la vignette ne soit pas sélectionnée.
                         .on_mouse_down(
                             MouseButton::Left,
@@ -245,18 +248,18 @@ impl Gallery {
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(self.selected == Some(id), |chip| chip.bg(rgb(0x2f4f7f)))
+                    .when(self.people.selected == Some(id), |chip| chip.bg(rgb(0x2f4f7f)))
                     .border_2()
                     .border_color(if cursor == Some(index) { rgb(FOCUS) } else { rgba(0x00000000) })
                     .hover(|style| style.bg(rgb(0x3a3a3a)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.people_cursor = index;
+                        this.people.cursor = index;
                         this.toggle_person(id, window, cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
-                            if this.trash_view || this.selected == Some(id) {
+                            if this.people.trash_view || this.people.selected == Some(id) {
                                 this.trash_person(id, cx);
                             }
                         }),
@@ -270,11 +273,11 @@ impl Gallery {
                         person.name.as_deref().unwrap_or("Personne sans nom"),
                         super::words::count(person.face_count, "photo")
                     ))
-                    .aria_selected(self.selected == Some(id))
+                    .aria_selected(self.people.selected == Some(id))
                     .child(portrait)
                     // Hors corbeille, pas de bouton sur le portrait : on y écartait
                     // des personnes par erreur. Le bouton est dans la barre du nom.
-                    .children(corner.filter(|_| self.trash_view || self.selected == Some(id)))
+                    .children(corner.filter(|_| self.people.trash_view || self.people.selected == Some(id)))
                     .child(
                         div()
                             .w_full()
@@ -286,19 +289,19 @@ impl Gallery {
                         div()
                             .text_xs()
                             // Plus clair sur le fond bleu de la personne choisie, pour rester lisible.
-                            .text_color(if self.selected == Some(id) { rgb(0xe0e0e0) } else { rgb(0x909090) })
+                            .text_color(if self.people.selected == Some(id) { rgb(0xe0e0e0) } else { rgb(0x909090) })
                             .child(person.face_count.to_string()),
                     )
             })
             .collect();
 
-        let hint = if self.trash_view {
+        let hint = if self.people.trash_view {
             "Corbeille : ces personnes ne sont plus proposées. Survolez une vignette et cliquez ↩ (ou touche Suppr) pour la reproposer."
         } else {
             "Personnes : clic ou Entrée pour voir ses photos et la nommer. Une fois la personne choisie, la poubelle sur son portrait (ou la touche Suppr) cesse de la proposer, sans toucher aux photos."
         };
         let trash_label =
-            if self.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.trashed) };
+            if self.people.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.people.trashed) };
         let trash = div()
             .id("trash-view")
             .px_2()
@@ -306,7 +309,7 @@ impl Gallery {
             .rounded_md()
             .cursor_pointer()
             .text_xs()
-            .when(self.trash_view, |button| button.bg(rgb(0x2f4f7f)))
+            .when(self.people.trash_view, |button| button.bg(rgb(0x2f4f7f)))
             .hover(|style| style.bg(rgb(0x3a3a3a)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_trash_view(cx)))
             .child(trash_label.clone());
@@ -325,7 +328,7 @@ impl Gallery {
                         .gap_2()
                         .child(div().text_xs().text_color(rgb(0x909090)).child(hint))
                         .child(trash)
-                        .children((self.undoable > 0).then(|| {
+                        .children((self.people.undoable > 0).then(|| {
                             let undo = div()
                                 .id("undo-merge")
                                 .px_2()
@@ -341,14 +344,14 @@ impl Gallery {
                 .child(
                     div()
                         .id("people")
-                        .track_focus(&self.people_focus)
+                        .track_focus(&self.people.focus)
                         .on_key_down(cx.listener(Self::on_people_key))
                         .role(gpui::Role::ListBox)
                         .aria_label("Personnes")
                         .flex()
                         .gap_1()
                         .overflow_x_scroll()
-                        .track_scroll(&self.people_scroll)
+                        .track_scroll(&self.people.scroll)
                         .children(chips),
                 ),
         )
@@ -360,15 +363,15 @@ impl Gallery {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        self.selected?;
+        self.people.selected?;
         let bar = div().flex().items_center().gap_2().px_2().pb_2();
-        if self.trash_view {
+        if self.people.trash_view {
             return None;
         }
         Some(
             bar.child("Nom :")
                 .child(
-                    self.name
+                    self.people.name
                         .render("name", "Qui est-ce ?", window)
                         .on_key_down(cx.listener(Self::on_name_key)),
                 )
@@ -378,7 +381,7 @@ impl Gallery {
                         .text_color(rgb(0x909090))
                         .child("Entrée pour valider. Un nom déjà utilisé fusionne les deux personnes."),
                 )
-                .children(self.selected.map(|id| {
+                .children(self.people.selected.map(|id| {
                     super::editor::chip(("person-drop", 0), "Ne plus proposer cette personne", false)
                         .on_click(cx.listener(move |this, _, _, cx| this.trash_person(id, cx)))
                 })),
@@ -387,16 +390,17 @@ impl Gallery {
 
     /// Groupes ressemblants, visibles quand une personne est sélectionnée.
     pub(super) fn render_lookalikes(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        self.selected?;
+        self.people.selected?;
         let chips: Vec<_> = self
+            .people
             .lookalikes
             .iter()
-            .filter_map(|id| self.people.iter().find(|person| person.id == *id))
+            .filter_map(|id| self.people.list.iter().find(|person| person.id == *id))
             .take(MAX_LOOKALIKES)
             .map(|person| {
                 let (id, cover) = (person.id, person.cover);
                 let portrait = div().size(px(40.0)).rounded_full().overflow_hidden();
-                let portrait = match self.portraits.get(person.cover) {
+                let portrait = match self.people.portraits.get(person.cover) {
                     Some(image) => {
                         portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
                     }
