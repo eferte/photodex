@@ -691,10 +691,13 @@ impl Library {
             self.sync_root(catalog.as_mut(), root)?;
         }
         // Les analyseurs qui lisent le fichier passent ensemble, pour ne lire
-        // chaque photo qu'une fois ; ceux qui lisent la vignette viennent après.
+        // chaque photo qu'une fois par passe : les rapides d'abord, qui font les
+        // vignettes, puis les lourds. Ceux qui lisent la vignette viennent après.
         let (on_thumbnails, on_files): (Vec<&dyn Analyzer>, Vec<&dyn Analyzer>) =
             self.readers.analyzers.iter().map(Box::as_ref).filter(|a| a.ready()).partition(|a| a.uses_thumbnail());
-        self.run_on_files(catalog.as_mut(), &on_files)?;
+        let (heavy, quick): (Vec<&dyn Analyzer>, Vec<&dyn Analyzer>) = on_files.into_iter().partition(|a| a.heavy());
+        self.run_on_files(catalog.as_mut(), &quick)?;
+        self.run_on_files(catalog.as_mut(), &heavy)?;
         for analyzer in on_thumbnails {
             self.run_on_thumbnails(catalog.as_mut(), analyzer)?;
         }

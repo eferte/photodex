@@ -147,6 +147,11 @@ pub trait Analyzer: Send + Sync {
     fn uses_thumbnail(&self) -> bool {
         false
     }
+    /// `true` si l'analyse d'un fichier prend des secondes : elle passe après
+    /// les analyses rapides, pour que les vignettes apparaissent sans l'attendre.
+    fn heavy(&self) -> bool {
+        false
+    }
     /// `false` tant que ses modèles ne sont pas sur le disque : l'analyseur est
     /// alors sauté, et ses médias restent en attente.
     fn ready(&self) -> bool {

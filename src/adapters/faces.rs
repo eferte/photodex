@@ -246,6 +246,10 @@ impl Analyzer for FaceAnalyzer {
         4
     }
 
+    fn heavy(&self) -> bool {
+        true
+    }
+
     fn ready(&self) -> bool {
         [DETECTOR_FILE, RECOGNIZER_FILE].iter().all(|file| self.models_dir.join(file).is_file())
     }

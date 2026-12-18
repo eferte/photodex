@@ -201,6 +201,10 @@ impl Analyzer for TextReader {
         1
     }
 
+    fn heavy(&self) -> bool {
+        true
+    }
+
     fn ready(&self) -> bool {
         self.files().iter().all(|file| file.is_file())
     }
