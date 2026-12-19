@@ -28,6 +28,9 @@ pub struct Album {
     pub count: usize,
 }
 
+/// Fichiers RAW lus par leur aperçu JPEG intégré.
+pub const RAW_EXTENSIONS: &[&str] = &["nef", "nrw", "cr2", "arw", "dng"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
@@ -36,7 +39,11 @@ pub enum MediaKind {
 
 impl MediaKind {
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_ascii_lowercase().as_str() {
+        let ext = ext.to_ascii_lowercase();
+        if RAW_EXTENSIONS.contains(&ext.as_str()) {
+            return Some(Self::Image);
+        }
+        match ext.as_str() {
             "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
             | "avif" => Some(Self::Image),
             "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "3gp" | "webm" => Some(Self::Video),
@@ -166,5 +173,6 @@ mod tests {
         assert_eq!(MediaKind::from_extension("JPG"), Some(MediaKind::Image));
         assert_eq!(MediaKind::from_extension("mov"), Some(MediaKind::Video));
         assert_eq!(MediaKind::from_extension("txt"), None);
+        assert_eq!(MediaKind::from_extension("NEF"), Some(MediaKind::Image));
     }
 }

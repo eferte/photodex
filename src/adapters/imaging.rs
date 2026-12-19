@@ -49,14 +49,26 @@ pub fn working(path: &Path) -> Option<Rc<Working>> {
 const MAX_POINTS: u64 = 200_000_000;
 
 /// Décodage JPEG directement en réduit (1/2, 1/4 ou 1/8), sans passer par la
-/// pleine définition. `None` pour les autres formats.
+/// pleine définition. Un RAW passe par son aperçu JPEG. `None` pour les autres formats.
 fn decode_reduced(path: &Path) -> Option<Working> {
+    if super::raw::is_raw(path) {
+        let preview = super::raw::preview(path)?;
+        return reduce_jpeg(preview.jpeg.as_slice(), raw_orientation(&preview));
+    }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if ext != "jpg" && ext != "jpeg" {
         return None;
     }
-    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let mut decoder = jpeg_decoder::Decoder::new(file);
+    reduce_jpeg(std::io::BufReader::new(std::fs::File::open(path).ok()?), None)
+}
+
+fn raw_orientation(preview: &super::raw::Preview) -> Option<image::metadata::Orientation> {
+    image::metadata::Orientation::from_exif(u8::try_from(preview.orientation?).ok()?)
+}
+
+/// `orientation` prime sur celle de l'EXIF du JPEG.
+fn reduce_jpeg(jpeg: impl std::io::Read, orientation: Option<image::metadata::Orientation>) -> Option<Working> {
+    let mut decoder = jpeg_decoder::Decoder::new(jpeg);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
     if info.width as u64 * info.height as u64 > MAX_POINTS {
@@ -73,7 +85,7 @@ fn decode_reduced(path: &Path) -> Option<Working> {
         _ => return None,
     };
     let mut image = DynamicImage::ImageRgb8(image);
-    if let Some(orientation) = decoder.exif_data().and_then(exif_orientation) {
+    if let Some(orientation) = orientation.or_else(|| decoder.exif_data().and_then(exif_orientation)) {
         image.apply_orientation(orientation);
     }
     // Une rotation d'un quart de tour échange largeur et hauteur.
@@ -97,15 +109,28 @@ pub fn fit_within(width: u32, height: u32, max: u32) -> (u32, u32) {
 /// Décode l'image en pleine définition, en appliquant l'orientation EXIF. `None` si le format n'est
 /// pas pris en charge (HEIC par exemple) ou si le fichier est corrompu.
 pub fn decode(path: &Path) -> Option<DynamicImage> {
-    let mut decoder =
-        ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    if super::raw::is_raw(path) {
+        let preview = super::raw::preview(path)?;
+        let orientation = raw_orientation(&preview);
+        let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(preview.jpeg)).ok()?;
+        return full(decoder, orientation);
+    }
+    let decoder = ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    full(decoder, None)
+}
+
+/// `orientation` prime sur celle que porte le fichier.
+fn full(mut decoder: impl ImageDecoder, orientation: Option<image::metadata::Orientation>) -> Option<DynamicImage> {
     // Un fichier qui annonce une image démesurée ferait réserver des
     // gigaoctets avant même d'être lu.
     let (width, height) = decoder.dimensions();
     if width as u64 * height as u64 > MAX_POINTS {
         return None;
     }
-    let orientation = decoder.orientation().ok()?;
+    let orientation = match orientation {
+        Some(orientation) => orientation,
+        None => decoder.orientation().ok()?,
+    };
     let mut img = DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
     Some(img)
