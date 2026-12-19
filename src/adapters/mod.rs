@@ -18,6 +18,7 @@ mod parallax_page;
 pub mod ocr;
 pub mod prefs;
 pub mod quality;
+mod raw;
 pub mod sqlite;
 pub mod thumbnail;
 pub mod upscale;
