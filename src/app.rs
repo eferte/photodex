@@ -646,6 +646,12 @@ impl Library {
         Ok(tidy::bursts(&shots, alike))
     }
 
+    /// Copies d'un même fichier, la copie proposée à garder en tête de chaque groupe.
+    pub fn copies(&self) -> Result<Vec<Vec<(MediaId, PathBuf)>>> {
+        let files = self.catalog()?.files()?;
+        Ok(tidy::copies(&files, |path| self.source.fingerprint(path)))
+    }
+
     /// Tout ce qu'on sait de la photo `id` : son fichier, ce que l'appareil
     /// y a inscrit, et ce que l'application y a lu.
     pub fn details(&self, id: MediaId) -> Result<Vec<(String, String)>> {
@@ -932,6 +938,9 @@ mod tests {
         fn create(&self, path: &Path, _: &[u8]) -> Result<()> {
             anyhow::ensure!(self.present.lock().unwrap().insert(path.to_path_buf()), "fichier écrasé : {}", path.display());
             Ok(())
+        }
+        fn fingerprint(&self, _: &Path) -> Option<[u8; 32]> {
+            None
         }
     }
 

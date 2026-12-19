@@ -1,6 +1,10 @@
-//! Ménage : rafales de photos presque identiques, et photos ratées.
+//! Ménage : rafales de photos presque identiques, copies d'un même fichier,
+//! et photos ratées.
 
 use super::MediaId;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Ce qu'on sait d'une photo pour juger de sa qualité.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +69,32 @@ pub fn bursts(shots: &[Shot], alike: impl Fn(MediaId, MediaId) -> bool) -> Vec<V
         .collect()
 }
 
+/// Copies d'un même fichier parmi `files` (identifiant, chemin, taille) :
+/// même taille, puis même `fingerprint`. Dans chaque groupe, le chemin le plus
+/// court vient en tête : c'est la copie qu'on propose de garder.
+pub fn copies(
+    files: &[(MediaId, PathBuf, u64)],
+    fingerprint: impl Fn(&Path) -> Option<[u8; 32]> + Sync,
+) -> Vec<Vec<(MediaId, PathBuf)>> {
+    let mut by_size: HashMap<u64, Vec<&(MediaId, PathBuf, u64)>> = HashMap::new();
+    for file in files {
+        by_size.entry(file.2).or_default().push(file);
+    }
+    let candidates: Vec<&(MediaId, PathBuf, u64)> = by_size.into_values().filter(|same| same.len() > 1).flatten().collect();
+    let printed: Vec<((u64, [u8; 32]), &(MediaId, PathBuf, u64))> =
+        candidates.par_iter().filter_map(|file| Some(((file.2, fingerprint(&file.1)?), *file))).collect();
+    let mut groups: HashMap<(u64, [u8; 32]), Vec<(MediaId, PathBuf)>> = HashMap::new();
+    for (key, (id, path, _)) in printed {
+        groups.entry(key).or_default().push((*id, path.clone()));
+    }
+    let mut groups: Vec<Vec<(MediaId, PathBuf)>> = groups.into_values().filter(|group| group.len() > 1).collect();
+    for group in &mut groups {
+        group.sort_by_key(|(_, path)| (path.components().count(), path.as_os_str().len(), path.clone()));
+    }
+    groups.sort_by(|a, b| a[0].1.cmp(&b[0].1));
+    groups
+}
+
 /// Photos ratées : floues, presque noires ou brûlées, les pires d'abord.
 pub fn failed(shots: &[Shot]) -> Vec<MediaId> {
     let mut failed: Vec<(f32, MediaId)> = shots
@@ -107,6 +137,28 @@ mod tests {
         ];
         let alike = |a: MediaId, b: MediaId| a != 4 && b != 4;
         assert_eq!(bursts(&shots, alike), [vec![2, 3, 1]]);
+    }
+
+    #[test]
+    fn copies_share_size_and_fingerprint_and_the_shortest_path_comes_first() {
+        let file = |id: MediaId, path: &str, size: u64| (id, PathBuf::from(path), size);
+        let files = [
+            file(1, "/photos/2024/vacances/a.jpg", 10),
+            file(2, "/photos/a.jpg", 10),
+            file(3, "/photos/tri/a.jpg", 10),
+            // Même taille, autre contenu.
+            file(4, "/photos/b.jpg", 10),
+            file(5, "/photos/c.jpg", 20),
+            file(6, "/photos/d.jpg", 30),
+            file(7, "/photos/copie/d.jpg", 30),
+        ];
+        let fingerprint = |path: &Path| {
+            let name = path.file_name()?.to_str()?.as_bytes()[0];
+            Some([name; 32])
+        };
+        let ids = |group: &Vec<(MediaId, PathBuf)>| group.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let found: Vec<Vec<MediaId>> = copies(&files, fingerprint).iter().map(ids).collect();
+        assert_eq!(found, [vec![2, 3, 1], vec![6, 7]]);
     }
 
     #[test]

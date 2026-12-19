@@ -118,6 +118,8 @@ pub trait Catalog {
     fn set_in_album(&mut self, album: crate::domain::AlbumId, ids: &[MediaId], inside: bool) -> Result<()>;
     /// Les photos présentes, de la plus ancienne à la plus récente, avec leur qualité.
     fn shots(&self) -> Result<Vec<crate::domain::tidy::Shot>>;
+    /// Médias présents : identifiant, chemin complet, taille en octets.
+    fn files(&self) -> Result<Vec<(MediaId, PathBuf, u64)>>;
 
     /// Préférence de l'utilisateur, par clé.
     fn setting(&self, key: &str) -> Result<Option<String>>;
@@ -136,6 +138,8 @@ pub trait MediaSource: Send + Sync {
     fn copy(&self, from: &Path, to: &Path) -> Result<()>;
     /// Écrit `bytes` dans un nouveau fichier ; échoue si `path` existe déjà.
     fn create(&self, path: &Path, bytes: &[u8]) -> Result<()>;
+    /// Empreinte SHA-256 du contenu ; `None` si le fichier est illisible.
+    fn fingerprint(&self, path: &Path) -> Option<[u8; 32]>;
 }
 
 /// Une passe d'analyse enfichable (vignette, EXIF, modèle ONNX...).

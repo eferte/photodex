@@ -799,6 +799,17 @@ impl Catalog for SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn files(&self) -> Result<Vec<(MediaId, PathBuf, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, r.path, m.rel_path, m.size FROM media m JOIN roots r ON r.id = m.root_id
+             WHERE m.missing = 0",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?).join(r.get::<_, String>(2)?), r.get::<_, i64>(3)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn setting(&self, key: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
         Ok(self

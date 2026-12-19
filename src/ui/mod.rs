@@ -72,6 +72,8 @@ pub struct Gallery {
     /// Tri en cours de la grille, et place de chaque photo dans les rafales.
     scope: scope::Scope,
     marks: std::collections::HashMap<MediaId, scope::Mark>,
+    /// Chemin complet de chaque fichier, dans le tri des copies.
+    paths: std::collections::HashMap<MediaId, gpui::SharedString>,
     favourites: HashSet<MediaId>,
     /// Défilement des fenêtres par-dessus (réglages, choix d'un modèle), du
     /// panneau d'informations et du panneau de retouche.
@@ -230,6 +232,7 @@ impl Gallery {
             notice: None,
             scope: scope::Scope::All,
             marks: Default::default(),
+            paths: Default::default(),
             favourites: HashSet::new(),
             dialog_scroll: gpui::ScrollHandle::new(),
             info_scroll: gpui::ScrollHandle::new(),
@@ -327,6 +330,7 @@ impl Gallery {
         self.search.searching = !query.is_empty();
         self.scope = scope::Scope::All;
         self.marks.clear();
+        self.paths.clear();
         // Des coches sur des photos qu'on ne voit plus seraient un piège.
         self.picks.picked.clear();
         if query.is_empty() {
@@ -355,6 +359,7 @@ impl Gallery {
         let label = match self.scope {
             scope::Scope::All => format!("Recherche de « {} »…", self.search.input.text.trim()),
             scope::Scope::Bursts => "Recherche des rafales…".to_string(),
+            scope::Scope::Copies => "Recherche des copies : lecture des fichiers de même taille…".to_string(),
             scope::Scope::Similar(_) => "Recherche des photos qui ressemblent…".to_string(),
             scope::Scope::Failed => "Recherche des photos ratées…".to_string(),
             _ => String::new(),
@@ -429,7 +434,14 @@ impl Gallery {
                                 said.push_str(", favorite");
                             }
                             if mark.is_some_and(|mark| mark.best) {
-                                said.push_str(", la plus nette de sa rafale");
+                                said.push_str(match self.scope {
+                                    scope::Scope::Copies => ", copie proposée à garder",
+                                    _ => ", la plus nette de sa rafale",
+                                });
+                            }
+                            if let Some(path) = self.paths.get(&id) {
+                                said.push_str(", ");
+                                said.push_str(path);
                             }
                             said
                         })
@@ -459,6 +471,7 @@ impl Gallery {
                             None => frame,
                         })
                         .children(self.picks.picked.contains(&id).then(Self::pick_badge))
+                        .children(self.paths.get(&id).cloned().map(|path| Self::path_badge(id, path)))
                         .children(mark.is_some_and(|mark| mark.best).then(Self::best_badge))
                         .children(self.favourites.contains(&id).then(Self::favourite_badge))
                         .children(self.timeline.month_starts.get(&index).cloned().map(Self::month_badge))

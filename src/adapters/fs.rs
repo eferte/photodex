@@ -59,6 +59,20 @@ impl MediaSource for LocalFiles {
         use std::io::Write;
         Ok(new_file(path)?.write_all(bytes)?)
     }
+
+    fn fingerprint(&self, path: &Path) -> Option<[u8; 32]> {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            match file.read(&mut buffer).ok()? {
+                0 => return Some(hasher.finalize().into()),
+                read => hasher.update(&buffer[..read]),
+            }
+        }
+    }
 }
 
 fn new_file(path: &Path) -> anyhow::Result<std::fs::File> {

@@ -1,5 +1,5 @@
 //! Ce que la grille montre : toutes les photos, ou un tri particulier
-//! (rafales de photos presque identiques, photos ratées).
+//! (rafales de photos presque identiques, copies d'un même fichier, photos ratées).
 
 use super::Gallery;
 use super::icons::{ACTIVE, icon, icon_button};
@@ -7,6 +7,7 @@ use super::text_input::KeyOutcome;
 use crate::domain::{AlbumId, MediaId};
 use gpui::{Context, KeyDownEvent, Stateful, Window, div, prelude::*, px, rgb};
 use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Scope {
@@ -14,6 +15,8 @@ pub enum Scope {
     All,
     /// Rafales : la meilleure photo de chacune en tête.
     Bursts,
+    /// Copies d'un même fichier, celle au chemin le plus court en tête.
+    Copies,
     /// Photos floues, noires ou brûlées, les pires d'abord.
     Failed,
     Favourites,
@@ -39,13 +42,14 @@ impl Gallery {
         let scope = if self.scope == scope { Scope::All } else { scope };
         self.scope = scope;
         self.marks.clear();
+        self.paths.clear();
         self.search.input.text.clear();
         self.clear_picks(cx);
         self.search.run += 1;
         self.search.results = None;
         self.search.searching = scope != Scope::All;
         self.grid.cursor = 0;
-        if !matches!(scope, Scope::Bursts | Scope::Failed | Scope::Similar(_)) {
+        if !matches!(scope, Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_)) {
             // Favoris et albums se lisent d'un trait dans le catalogue.
             self.search.searching = false;
             return self.reload(cx);
@@ -54,9 +58,14 @@ impl Gallery {
         let (library, search_id) = (self.library.clone(), self.search.run);
         Self::background(cx, move || {
                 anyhow::Ok(match scope {
-                    Scope::Bursts => library.bursts()?,
-                    Scope::Similar(id) => vec![library.similar(id)?],
-                    _ => vec![library.failed_shots()?],
+                    Scope::Bursts => (library.bursts()?, Vec::new()),
+                    Scope::Copies => {
+                        let copies = library.copies()?;
+                        let groups = copies.iter().map(|group| group.iter().map(|(id, _)| *id).collect()).collect();
+                        (groups, copies.into_iter().flatten().collect())
+                    }
+                    Scope::Similar(id) => (vec![library.similar(id)?], Vec::new()),
+                    _ => (vec![library.failed_shots()?], Vec::new()),
                 })
         }, move |this, found, cx| {
             if this.search.run != search_id {
@@ -64,10 +73,11 @@ impl Gallery {
             }
             this.search.searching = false;
             match found {
-                Ok(groups) => {
-                    if scope == Scope::Bursts {
+                Ok((groups, paths)) => {
+                    if matches!(scope, Scope::Bursts | Scope::Copies) {
                         this.marks = marks(&groups);
                     }
+                    this.paths = paths.iter().map(|(id, path)| (*id, path.display().to_string().into())).collect();
                     this.search.results = Some(groups.concat());
                 }
                 Err(err) => this.notice = Some(super::words::said(&err)),
@@ -259,6 +269,7 @@ impl Gallery {
             )
             .child(super::icons::separator())
             .child(button("scope-bursts", "copy", "Rafales : photos presque identiques", Scope::Bursts, self.scope == Scope::Bursts))
+            .child(button("scope-copies", "files", "Copies : le même fichier dans plusieurs dossiers", Scope::Copies, self.scope == Scope::Copies))
             .child(button("scope-failed", "circle-alert", "Photos ratées : floues, noires ou brûlées", Scope::Failed, self.scope == Scope::Failed))
     }
 
@@ -281,6 +292,15 @@ impl Gallery {
                     format!("{} en trop", super::words::count(self.ids.len().saturating_sub(groups), "photo"))
                 )
             }
+            Scope::Copies if self.ids.is_empty() => "Aucune copie : chaque fichier n'existe qu'une fois.".to_string(),
+            Scope::Copies => {
+                let groups = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| mark.best)).count();
+                format!(
+                    "{} en plusieurs exemplaires, {} en trop. La médaille marque la copie au chemin le plus court : celle qu'on propose de garder.",
+                    super::words::count(groups, "fichier"),
+                    super::words::count(self.ids.len().saturating_sub(groups), "copie")
+                )
+            }
             Scope::Failed if self.ids.is_empty() => "Aucune photo ratée.".to_string(),
             Scope::Failed => format!(
                 "{} peut-être, les pires d'abord. Cochez celles à jeter (Espace, ou {}+clic), puis Suppr.",
@@ -288,8 +308,9 @@ impl Gallery {
                 super::words::PICK_KEY
             ),
         };
-        let spares = (self.scope == Scope::Bursts && !self.ids.is_empty()).then(|| {
-            super::editor::chip(("pick-spares", 0), "Cocher les photos en trop", false)
+        let spares = (matches!(self.scope, Scope::Bursts | Scope::Copies) && !self.ids.is_empty()).then(|| {
+            let label = if self.scope == Scope::Copies { "Cocher les copies en trop" } else { "Cocher les photos en trop" };
+            super::editor::chip(("pick-spares", 0), label, false)
                 .on_click(cx.listener(|this, _, _, cx| this.pick_spares(cx)))
         });
         Some(
@@ -309,6 +330,28 @@ impl Gallery {
     /// Étoile d'un favori, en bas à gauche de sa vignette.
     pub(super) fn favourite_badge() -> impl IntoElement {
         div().absolute().bottom(px(8.0)).left(px(8.0)).child(icon("star").text_color(rgb(0xffd060)))
+    }
+
+    /// Dossier du fichier en haut de sa vignette, chemin complet au survol.
+    /// Quand le dossier est trop long, c'est son début qui disparaît.
+    pub(super) fn path_badge(id: MediaId, path: gpui::SharedString) -> impl IntoElement {
+        let folder = tail(Path::new(path.as_ref()));
+        div()
+            .id(("cell-path", id as usize))
+            .tooltip(move |_, cx| -> gpui::AnyView { cx.new(|_| super::icons::Tip(path.clone())).into() })
+            .absolute()
+            .top(px(8.0))
+            .left(px(36.0))
+            .right(px(36.0))
+            .rounded_sm()
+            .px_1()
+            .flex()
+            .justify_end()
+            .overflow_hidden()
+            .bg(gpui::rgba(0x000000c0))
+            .text_xs()
+            .text_color(rgb(0xe0e0e0))
+            .child(div().flex_none().whitespace_nowrap().child(folder))
     }
 
     /// Étoile de la meilleure photo d'une rafale, en haut à droite de sa vignette.
@@ -342,6 +385,16 @@ fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui:
         .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
         // L'état actif se voit aussi au contour, pas seulement à la couleur du fond.
         .when(active, |element| element.border_color(rgb(0x8ab4f8)))
+}
+
+/// Fin du dossier du fichier, assez pour distinguer les copies sans déborder.
+fn tail(path: &Path) -> String {
+    const SHOWN: usize = 80;
+    let full = path.parent().unwrap_or(path).display().to_string();
+    match full.chars().count() > SHOWN {
+        true => format!("…{}", full.chars().skip(full.chars().count() - SHOWN).collect::<String>()),
+        false => full,
+    }
 }
 
 /// Place de chaque photo dans les rafales `groups`, dont la première est la meilleure.

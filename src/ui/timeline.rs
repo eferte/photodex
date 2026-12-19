@@ -20,7 +20,7 @@ impl Gallery {
     /// Vrai quand la grille est classée par date : la frise a alors un sens.
     fn chronological(&self) -> bool {
         match self.scope {
-            Scope::Bursts | Scope::Failed | Scope::Similar(_) => false,
+            Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_) => false,
             Scope::All => self.search.results.is_none(),
             _ => true,
         }
