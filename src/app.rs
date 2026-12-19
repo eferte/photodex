@@ -646,6 +646,12 @@ impl Library {
         Ok(tidy::bursts(&shots, alike))
     }
 
+    /// Réanalyse ces médias, vignette comprise, sans parcourir les dossiers ; attend la fin.
+    pub fn reindex(&self, ids: &[MediaId]) -> Result<()> {
+        self.catalog()?.forget_media(ids)?;
+        self.index(Some(Vec::new()))
+    }
+
     /// Copies d'un même fichier, la copie proposée à garder en tête de chaque groupe.
     pub fn copies(&self) -> Result<Vec<Vec<(MediaId, PathBuf)>>> {
         let files = self.catalog()?.files()?;

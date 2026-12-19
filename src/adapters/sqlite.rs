@@ -243,6 +243,14 @@ impl Catalog for SqliteCatalog {
         Ok(())
     }
 
+    fn forget_media(&mut self, ids: &[MediaId]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM analysis WHERE media_id = ?1", [id])?;
+        }
+        Ok(tx.commit()?)
+    }
+
     fn root_id(&mut self, path: &Path) -> Result<RootId> {
         let path = path.to_string_lossy();
         self.conn.execute("INSERT OR IGNORE INTO roots(path) VALUES (?1)", [&path])?;
@@ -849,6 +857,15 @@ mod tests {
         };
         let (first, second) = (person(0.0), person(0.5));
         (catalog, first, second)
+    }
+
+    #[test]
+    fn a_forgotten_media_is_analysed_again() {
+        let (mut catalog, ..) = catalog();
+        catalog.record("thumbnail", 1, vec![(1, Vec::new())]).unwrap();
+        assert!(catalog.pending("thumbnail", 1).unwrap().is_empty());
+        catalog.forget_media(&[1]).unwrap();
+        assert_eq!(catalog.pending("thumbnail", 1).unwrap().len(), 1);
     }
 
     #[test]

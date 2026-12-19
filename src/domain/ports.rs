@@ -20,6 +20,8 @@ pub trait Catalog {
     fn remove_root(&mut self, path: &Path) -> Result<()>;
     /// Oublie que l'analyseur est passé : ses résultats seront recalculés.
     fn forget_analysis(&mut self, analyzer: &str) -> Result<()>;
+    /// Oublie tous les analyseurs passés sur ces médias : ils seront réanalysés.
+    fn forget_media(&mut self, ids: &[MediaId]) -> Result<()>;
     /// Enregistre le dossier s'il est nouveau et renvoie son identifiant.
     fn root_id(&mut self, path: &Path) -> Result<RootId>;
     /// Empreintes connues des fichiers d'un dossier, par chemin relatif.

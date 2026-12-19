@@ -21,6 +21,7 @@ enum Command {
     Favourite,
     Similar,
     NotOnPhoto,
+    Reindex,
     Trash,
 }
 
@@ -60,7 +61,7 @@ impl Gallery {
                 commands.push(Command::NotOnPhoto);
             }
         }
-        commands.push(Command::Trash);
+        commands.extend([Command::Reindex, Command::Trash]);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.menu = Some(PhotoMenu { ids, at, commands, cursor: 0, focus });
@@ -103,6 +104,8 @@ impl Gallery {
                 let name = self.filtered_person().and_then(|person| person.name.clone());
                 format!("{} n'est pas sur cette photo", name.unwrap_or_else(|| "Cette personne".into()))
             }
+            Command::Reindex if many => format!("Réindexer les {} photos", ids.len()),
+            Command::Reindex => "Réindexer".into(),
             Command::Trash if many => format!("Mettre les {} photos à la corbeille…", ids.len()),
             Command::Trash => "Mettre à la corbeille…".into(),
         }
@@ -123,9 +126,27 @@ impl Gallery {
             Command::Favourite => self.toggle_favourite(ids, cx),
             Command::Similar => self.set_scope(super::scope::Scope::Similar(first), cx),
             Command::NotOnPhoto => self.not_on_photo(first, cx),
+            Command::Reindex => self.reindex(ids, cx),
             Command::Trash => self.ask_trash_of(ids, window, cx),
         }
         cx.notify();
+    }
+
+    /// Refait vignette et analyses, utile quand une vignette reste grise.
+    fn reindex(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
+        self.notice = Some(format!("Réindexation : {} en cours…", super::words::count(ids.len(), "photo")));
+        let library = self.library.clone();
+        let done = ids.clone();
+        Self::background(cx, move || library.reindex(&ids), move |this, result, cx| {
+            match result {
+                Ok(()) => {
+                    this.thumbs.forget(&done);
+                    this.notice = Some(format!("{}.", super::words::count(done.len(), "photo réindexée")));
+                }
+                Err(err) => this.report("La réindexation", &err),
+            }
+            this.reload(cx);
+        });
     }
 
     fn with_paths(&mut self, ids: &[MediaId], act: impl FnOnce(&[std::path::PathBuf], &mut Context<Self>), cx: &mut Context<Self>) {

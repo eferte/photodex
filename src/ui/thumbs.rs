@@ -41,6 +41,12 @@ impl ThumbCache {
         self.thumbs.retain(|_, thumb| thumb.is_some());
     }
 
+    pub fn forget(&mut self, ids: &[i64]) {
+        for id in ids {
+            self.thumbs.remove(id);
+        }
+    }
+
     /// Quand le cache déborde, retire tout sauf `keep` et renvoie les images à libérer.
     pub fn evict(&mut self, keep: &[i64]) -> Vec<Arc<RenderImage>> {
         if self.thumbs.len() <= CAPACITY {
