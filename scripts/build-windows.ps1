@@ -37,6 +37,8 @@ if ($LASTEXITCODE -ne 0) { throw "la compilation du moteur a échoué" }
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force "$dist\engines", "$dist\models" | Out-Null
 Copy-Item target\release\photodex.exe $dist
+# ONNX Runtime est lié à DirectML : sans cette DLL à côté, l'exe ne démarre pas.
+Copy-Item target\release\DirectML.dll $dist
 Copy-Item "$work\build\bin\Release\sd-cli.exe" "$dist\engines"
 
 # Seuls les fichiers de la liste de l'application sont livrés.
