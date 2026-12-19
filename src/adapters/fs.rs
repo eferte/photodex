@@ -43,4 +43,24 @@ impl MediaSource for LocalFiles {
     fn is_available(&self, path: &Path) -> bool {
         path.exists()
     }
+
+    fn copy(&self, from: &Path, to: &Path) -> anyhow::Result<()> {
+        let mut source = std::fs::File::open(from)?;
+        let mut target = new_file(to)?;
+        if let Err(err) = std::io::copy(&mut source, &mut target) {
+            drop(target);
+            std::fs::remove_file(to).ok();
+            return Err(anyhow::anyhow!("copie de {} : {err}", from.display()));
+        }
+        Ok(())
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        use std::io::Write;
+        Ok(new_file(path)?.write_all(bytes)?)
+    }
+}
+
+fn new_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::File::create_new(path).map_err(|err| anyhow::anyhow!("création de {} : {err}", path.display()))
 }

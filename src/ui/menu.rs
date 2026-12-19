@@ -1,0 +1,271 @@
+//! Menu contextuel d'une vignette : clic droit, touche Menu ou Maj+F10.
+
+use super::Gallery;
+use super::clipboard::{self, Pasteable};
+use crate::domain::MediaId;
+use gpui::{
+    Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Point, Window, anchored, deferred, div, point, prelude::*, px,
+    rgb,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Open,
+    OpenWith,
+    Reveal,
+    Copy,
+    CopyPath,
+    Paste,
+    Favourite,
+    Similar,
+    NotOnPhoto,
+    Trash,
+}
+
+pub(super) struct PhotoMenu {
+    /// Photos visées : la photo du clic, ou toutes les cochées si elle en fait partie.
+    ids: Vec<MediaId>,
+    at: Point<Pixels>,
+    commands: Vec<Command>,
+    cursor: usize,
+    focus: FocusHandle,
+}
+
+/// Place à l'écran de la vignette sous le curseur, pour y ouvrir le menu au clavier.
+pub(super) type CursorBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+impl Gallery {
+    pub(super) fn open_menu(&mut self, index: usize, id: MediaId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<MediaId> = if self.picks.picked.contains(&id) {
+            self.ids.iter().copied().filter(|id| self.picks.picked.contains(id)).collect()
+        } else {
+            vec![id]
+        };
+        self.grid.cursor = index;
+        let single = ids.len() == 1;
+        let mut commands = Vec::new();
+        if single {
+            commands.extend([Command::Open, Command::OpenWith, Command::Reveal]);
+        }
+        commands.extend([Command::Copy, Command::CopyPath]);
+        if clipboard::pasteable(cx).is_some() {
+            commands.push(Command::Paste);
+        }
+        commands.push(Command::Favourite);
+        if single {
+            commands.push(Command::Similar);
+            if self.filtered_person().is_some() {
+                commands.push(Command::NotOnPhoto);
+            }
+        }
+        commands.push(Command::Trash);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.menu = Some(PhotoMenu { ids, at, commands, cursor: 0, focus });
+        cx.notify();
+    }
+
+    /// Ouvre le menu de la vignette sous le curseur, au milieu de celle-ci.
+    pub(super) fn open_menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.grid.cursor;
+        let Some(&id) = self.ids.get(index) else { return };
+        let at = match self.grid.cursor_bounds.get() {
+            Some(bounds) => bounds.center(),
+            None => point(px(200.0), px(200.0)),
+        };
+        self.open_menu(index, id, at, window, cx);
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.grid.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn label(&self, command: Command, ids: &[MediaId]) -> String {
+        let many = ids.len() > 1;
+        match command {
+            Command::Open => "Ouvrir".into(),
+            Command::OpenWith => "Ouvrir avec l'application par défaut".into(),
+            Command::Reveal => "Afficher dans le dossier".into(),
+            Command::Copy if many => format!("Copier les {} photos", ids.len()),
+            Command::Copy => "Copier".into(),
+            Command::CopyPath if many => "Copier les chemins".into(),
+            Command::CopyPath => "Copier le chemin".into(),
+            Command::Paste => "Coller dans ce dossier".into(),
+            Command::Favourite if ids.iter().all(|id| self.favourites.contains(id)) => "Retirer des favoris".into(),
+            Command::Favourite => "Ajouter aux favoris".into(),
+            Command::Similar => "Photos qui ressemblent".into(),
+            Command::NotOnPhoto => {
+                let name = self.filtered_person().and_then(|person| person.name.clone());
+                format!("{} n'est pas sur cette photo", name.unwrap_or_else(|| "Cette personne".into()))
+            }
+            Command::Trash if many => format!("Mettre les {} photos à la corbeille…", ids.len()),
+            Command::Trash => "Mettre à la corbeille…".into(),
+        }
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else { return };
+        self.grid.focus.focus(window, cx);
+        let ids = menu.ids;
+        let first = ids[0];
+        match command {
+            Command::Open => self.open_viewer(first, window, cx),
+            Command::OpenWith => self.with_paths(&ids, |paths, cx| cx.open_with_system(&paths[0]), cx),
+            Command::Reveal => self.with_paths(&ids, |paths, cx| cx.reveal_path(&paths[0]), cx),
+            Command::Copy => self.copy_photos(&ids, cx),
+            Command::CopyPath => self.with_paths(&ids, |paths, cx| clipboard::put_paths(paths, cx), cx),
+            Command::Paste => self.paste_beside(first, cx),
+            Command::Favourite => self.toggle_favourite(ids, cx),
+            Command::Similar => self.set_scope(super::scope::Scope::Similar(first), cx),
+            Command::NotOnPhoto => self.not_on_photo(first, cx),
+            Command::Trash => self.ask_trash_of(ids, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn with_paths(&mut self, ids: &[MediaId], act: impl FnOnce(&[std::path::PathBuf], &mut Context<Self>), cx: &mut Context<Self>) {
+        match self.library.media_paths(ids) {
+            Ok(paths) => act(&paths, cx),
+            Err(err) => self.report("La lecture du chemin", &err),
+        }
+    }
+
+    pub(super) fn copy_photos(&mut self, ids: &[MediaId], cx: &mut Context<Self>) {
+        let copied = self.library.media_paths(ids).and_then(|paths| clipboard::put_files(&paths, cx));
+        match copied {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "{} dans le presse-papiers : collez dans l'Explorateur, un message ou une autre application.",
+                    super::words::count(ids.len(), "photo copiée")
+                ));
+            }
+            Err(err) => self.report("La copie", &err),
+        }
+        cx.notify();
+    }
+
+    /// Colle les fichiers ou l'image du presse-papiers dans le dossier de la photo `beside`.
+    pub(super) fn paste_beside(&mut self, beside: MediaId, cx: &mut Context<Self>) {
+        let Some(pasteable) = clipboard::pasteable(cx) else {
+            self.notice = Some("Rien à coller : copiez d'abord des photos ou une image.".into());
+            return cx.notify();
+        };
+        self.notice = Some("Copie en cours…".into());
+        cx.notify();
+        let library = self.library.clone();
+        Self::background(
+            cx,
+            move || match pasteable {
+                Pasteable::Files(sources) => library.paste_files(&sources, beside),
+                Pasteable::Image { bytes, extension } => match library.paste_image(&bytes, extension, beside) {
+                    Ok(path) => (vec![path], None),
+                    Err(err) => (Vec::new(), Some(err)),
+                },
+            },
+            |this, (pasted, failure), cx| {
+                this.notice = Some(match (pasted.len(), failure) {
+                    (0, None) => "Rien n'a été collé : le presse-papiers ne contient ni photo ni vidéo.".to_string(),
+                    (n, None) => format!("{} dans le dossier ; elles apparaissent après l'indexation.", super::words::count(n, "copie faite")),
+                    (n, Some(err)) => format!("{}. Échec pour le reste : {}", super::words::count(n, "copie faite"), super::words::said(&err)),
+                });
+                if !pasted.is_empty() {
+                    this.library.refresh();
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn on_menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        let last = menu.commands.len() - 1;
+        match event.keystroke.key.as_str() {
+            "down" => menu.cursor = if menu.cursor == last { 0 } else { menu.cursor + 1 },
+            "up" => menu.cursor = menu.cursor.checked_sub(1).unwrap_or(last),
+            "home" => menu.cursor = 0,
+            "end" => menu.cursor = last,
+            "enter" | "space" => {
+                let command = menu.commands[menu.cursor];
+                self.run(command, window, cx);
+            }
+            "escape" | "tab" | "menu" => self.close_menu(window, cx),
+            "f10" if event.keystroke.modifiers.shift => self.close_menu(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        let items = menu.commands.iter().enumerate().map(|(position, &command)| {
+            let label = self.label(command, &menu.ids);
+            let key = match command {
+                Command::Open => "Entrée",
+                Command::Copy => "Ctrl+C",
+                Command::Paste => "Ctrl+V",
+                Command::Favourite => "F",
+                Command::NotOnPhoto => "R",
+                Command::Trash => "Suppr",
+                _ => "",
+            };
+            let gap = matches!(command, Command::Copy | Command::Favourite | Command::Trash) && position > 0;
+            div()
+                .id(("menu-item", position))
+                .role(gpui::Role::MenuItem)
+                .aria_label(label.clone())
+                .aria_selected(position == menu.cursor)
+                .when(gap, |item| item.mt_1().border_t_1().border_color(rgb(0x3a3a3a)).pt_1())
+                .child(
+                    div()
+                        .id(("menu-row", position))
+                        .flex()
+                        .items_center()
+                        .gap_6()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(position == menu.cursor, |row| row.bg(rgb(0x2f4f7f)))
+                        .hover(|row| row.bg(rgb(0x3a3a3a)))
+                        .when(command == Command::Trash, |row| row.text_color(rgb(0xf08080)))
+                        .child(div().flex_1().child(label))
+                        .child(div().text_xs().text_color(rgb(0x909090)).child(key))
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if let Some(menu) = this.menu.as_mut().filter(|menu| menu.cursor != position) {
+                                menu.cursor = position;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.run(command, window, cx);
+                        })),
+                )
+        });
+        let card = div()
+            .id("photo-menu")
+            .track_focus(&menu.focus)
+            .on_key_down(cx.listener(Self::on_menu_key))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
+            .role(gpui::Role::Menu)
+            .aria_label("Actions sur la photo")
+            .occlude()
+            .min_w(px(260.0))
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded_md()
+            .bg(rgb(0x262626))
+            .border_1()
+            .border_color(rgb(0x4a4a4a))
+            .shadow_lg()
+            .children(items);
+        Some(deferred(anchored().position(menu.at).snap_to_window_with_margin(px(8.0)).child(card)).priority(1))
+    }
+}

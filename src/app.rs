@@ -12,7 +12,7 @@ use crate::domain::ports::{
 use crate::domain::search::{SearchIndex, split_people, written};
 use crate::domain::avatar::{self, Kind, Looks};
 use crate::domain::tidy;
-use crate::domain::{Finding, FoundFile, Media, MediaId, PersonId, Picture};
+use crate::domain::{Finding, FoundFile, Media, MediaId, MediaKind, PersonId, Picture};
 use anyhow::{Context as _, Result, ensure};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -385,6 +385,58 @@ impl Library {
         let (_, path) = self.beside(id, "avatar", "png")?;
         self.images.save_png(avatar, &path)?;
         Ok(path)
+    }
+
+    pub fn media_paths(&self, ids: &[MediaId]) -> Result<Vec<PathBuf>> {
+        let catalog = self.catalog()?;
+        ids.iter().map(|&id| catalog.media_path(id)).collect()
+    }
+
+    /// Copie les photos et vidéos de `sources` dans le dossier du média
+    /// `beside`, sans rien écraser ; les autres fichiers sont ignorés. Rend
+    /// les copies faites et la première erreur.
+    pub fn paste_files(&self, sources: &[PathBuf], beside: MediaId) -> (Vec<PathBuf>, Option<anyhow::Error>) {
+        let folder = match self.folder_of(beside) {
+            Ok(folder) => folder,
+            Err(err) => return (Vec::new(), Some(err)),
+        };
+        let (mut pasted, mut failure) = (Vec::new(), None);
+        let media = sources.iter().filter(|source| {
+            source.extension().and_then(|ext| ext.to_str()).and_then(MediaKind::from_extension).is_some()
+        });
+        for source in media {
+            let copied = source
+                .file_name()
+                .context("fichier sans nom")
+                .and_then(|name| self.free_path(&folder.join(name)))
+                .and_then(|to| self.source.copy(source, &to).map(|()| to));
+            match copied {
+                Ok(to) => pasted.push(to),
+                Err(err) => failure = failure.or(Some(err)),
+            }
+        }
+        (pasted, failure)
+    }
+
+    /// Enregistre une image du presse-papiers dans le dossier du média `beside`.
+    pub fn paste_image(&self, bytes: &[u8], extension: &str, beside: MediaId) -> Result<PathBuf> {
+        let path = self.free_path(&self.folder_of(beside)?.join(format!("Image collée.{extension}")))?;
+        self.source.create(&path, bytes)?;
+        Ok(path)
+    }
+
+    fn folder_of(&self, id: MediaId) -> Result<PathBuf> {
+        Ok(self.catalog()?.media_path(id)?.parent().context("photo sans dossier")?.to_path_buf())
+    }
+
+    /// `wanted` s'il est libre, sinon le premier `nom (2).ext`, `nom (3).ext`… libre.
+    fn free_path(&self, wanted: &Path) -> Result<PathBuf> {
+        let stem = wanted.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let extension = wanted.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
+        std::iter::once(wanted.to_path_buf())
+            .chain((2..10_000).map(|n| wanted.with_file_name(format!("{stem} ({n}){extension}"))))
+            .find(|path| !self.source.is_available(path))
+            .context("aucun nom libre dans ce dossier")
     }
 
     /// Met les fichiers de ces médias à la corbeille du système et les retire
@@ -874,6 +926,13 @@ mod tests {
             self.present.lock().unwrap().remove(path);
             Ok(())
         }
+        fn copy(&self, _: &Path, to: &Path) -> Result<()> {
+            self.create(to, &[])
+        }
+        fn create(&self, path: &Path, _: &[u8]) -> Result<()> {
+            anyhow::ensure!(self.present.lock().unwrap().insert(path.to_path_buf()), "fichier écrasé : {}", path.display());
+            Ok(())
+        }
     }
 
     impl ImageFiles for Arc<Fake> {
@@ -1019,6 +1078,20 @@ mod tests {
         assert_eq!(first, Path::new("/photos/a_detoure.png"));
         assert_eq!(second, Path::new("/photos/a_detoure2.png"));
         // L'original est toujours là, et rien n'a été écrasé.
+        assert!(disk.is_available(Path::new("/photos/a.jpg")));
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn pasting_beside_a_photo_never_overwrites_and_skips_other_files() {
+        let (library, disk, index) = library("coller", Fake::default());
+        let sources = ["/ailleurs/a.jpg", "/ailleurs/notes.txt", "/ailleurs/film.MP4"].map(PathBuf::from);
+        let (pasted, failure) = library.paste_files(&sources, 2);
+        assert!(failure.is_none());
+        assert_eq!(pasted, [PathBuf::from("/photos/a (2).jpg"), PathBuf::from("/photos/film.MP4")]);
+        let image = library.paste_image(&[], "png", 1).unwrap();
+        assert_eq!(image, Path::new("/photos/Image collée.png"));
+        assert_eq!(library.paste_image(&[], "png", 1).unwrap(), Path::new("/photos/Image collée (2).png"));
         assert!(disk.is_available(Path::new("/photos/a.jpg")));
         std::fs::remove_file(index).ok();
     }

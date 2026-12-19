@@ -92,6 +92,24 @@ impl Gallery {
                 self.set_scope(super::scope::Scope::All, cx);
                 return cx.stop_propagation();
             }
+            "menu" => {
+                self.open_menu_at_cursor(window, cx);
+                return cx.stop_propagation();
+            }
+            "f10" if modifiers.shift => {
+                self.open_menu_at_cursor(window, cx);
+                return cx.stop_propagation();
+            }
+            "c" if modifiers.platform || modifiers.control => {
+                self.copy_photos(&self.aimed(), cx);
+                return cx.stop_propagation();
+            }
+            "v" if modifiers.platform || modifiers.control => {
+                if let Some(&id) = self.ids.get(cursor) {
+                    self.paste_beside(id, cx);
+                }
+                return cx.stop_propagation();
+            }
             "a" if modifiers.platform || modifiers.control => {
                 self.pick_range(0, last);
                 cx.notify();

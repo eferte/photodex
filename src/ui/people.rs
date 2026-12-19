@@ -101,7 +101,7 @@ impl Gallery {
     pub(super) fn render_filter_hint(&self) -> Option<impl IntoElement + use<>> {
         let name = self.filtered_person()?.name.clone().unwrap_or_else(|| "cette personne".into());
         Some(div().px_2().pb_2().text_xs().text_color(rgb(0x909090)).child(format!(
-            "Clic droit (ou touche R) sur une photo où {name} ne figure pas pour la retirer de ses photos."
+            "Une photo où {name} ne figure pas ? Touche R, ou clic droit puis « {name} n'est pas sur cette photo »."
         )))
     }
 

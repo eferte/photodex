@@ -132,6 +132,10 @@ pub trait MediaSource: Send + Sync {
     fn is_available(&self, path: &Path) -> bool;
     /// Met le fichier à la corbeille du système, d'où il reste récupérable.
     fn trash(&self, path: &Path) -> Result<()>;
+    /// Copie `from` en `to` ; échoue si `to` existe déjà.
+    fn copy(&self, from: &Path, to: &Path) -> Result<()>;
+    /// Écrit `bytes` dans un nouveau fichier ; échoue si `path` existe déjà.
+    fn create(&self, path: &Path, bytes: &[u8]) -> Result<()>;
 }
 
 /// Une passe d'analyse enfichable (vignette, EXIF, modèle ONNX...).

@@ -87,7 +87,7 @@ impl Gallery {
     }
 
     /// Photos visées par une commande : celles cochées, sinon celle sous le curseur.
-    fn aimed(&self) -> Vec<MediaId> {
+    pub(super) fn aimed(&self) -> Vec<MediaId> {
         match self.picks.picked.is_empty() {
             true => self.ids.get(self.grid.cursor).copied().into_iter().collect(),
             false => self.picks.picked.iter().copied().collect(),

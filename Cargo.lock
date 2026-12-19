@@ -3846,6 +3846,7 @@ dependencies = [
  "trash",
  "ureq 2.12.1",
  "walkdir 3.1.1",
+ "windows 0.62.2",
 ]
 
 [[package]]

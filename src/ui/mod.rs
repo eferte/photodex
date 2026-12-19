@@ -2,10 +2,12 @@
 
 mod avatar;
 mod chooser;
+mod clipboard;
 mod cutout;
 mod editor;
 mod icons;
 mod keyboard;
+mod menu;
 mod parallax;
 mod people;
 mod scope;
@@ -64,6 +66,7 @@ pub struct Gallery {
     chooser: Option<chooser::Chooser>,
     /// Question posée avant un geste qui ferait perdre quelque chose.
     confirm: Option<selection::Confirm>,
+    menu: Option<menu::PhotoMenu>,
     /// Dernier message à lire en haut de la fenêtre.
     notice: Option<String>,
     /// Tri en cours de la grille, et place de chaque photo dans les rafales.
@@ -88,6 +91,7 @@ struct Grid {
     columns: Option<usize>,
     /// Colonnes et côté des vignettes au dernier rendu.
     layout: (usize, Pixels),
+    cursor_bounds: menu::CursorBounds,
 }
 
 /// Bandeau des personnes ; au clavier, même principe que la zone des vignettes.
@@ -188,6 +192,7 @@ impl Gallery {
                 scroll: UniformListScrollHandle::new(),
                 columns,
                 layout: (1, px(AUTO_CELL)),
+                cursor_bounds: Default::default(),
             },
             people: People {
                 list: Vec::new(),
@@ -221,6 +226,7 @@ impl Gallery {
             packs: Vec::new(),
             chooser: None,
             confirm: None,
+            menu: None,
             notice: None,
             scope: scope::Scope::All,
             marks: Default::default(),
@@ -433,8 +439,19 @@ impl Gallery {
                         }))
                         .on_mouse_down(
                             gpui::MouseButton::Right,
-                            cx.listener(move |this, _, _, cx| this.not_on_photo(id, cx)),
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_menu(index, id, event.position, window, cx);
+                            }),
                         )
+                        .when(index == self.grid.cursor, |cell| {
+                            let bounds = self.grid.cursor_bounds.clone();
+                            cell.child(
+                                gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                        })
                         .child(match self.thumbs.get(id) {
                             Some(thumb) => frame.child(
                                 img(thumb.clone()).size_full().object_fit(ObjectFit::Cover),
@@ -622,6 +639,7 @@ impl Render for Gallery {
             .children(self.render_viewer(window, cx))
             .children(self.render_settings(window, cx))
             .children(self.render_chooser(cx))
+            .children(self.render_menu(cx))
             .children(self.render_confirm(cx))
             .into_any_element()
     }
