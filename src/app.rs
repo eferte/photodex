@@ -736,7 +736,7 @@ impl Library {
         let _turn = self.indexing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut catalog = self.catalog()?;
         let roots = match roots {
-            Some(roots) => roots,
+            Some(roots) => crate::domain::roots_to_scan(roots, &catalog.roots()?),
             None => catalog.roots()?,
         };
         for root in &roots {

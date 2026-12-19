@@ -12,7 +12,7 @@ pub mod effects;
 pub mod tidy;
 pub mod timeline;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type MediaId = i64;
 pub type RootId = i64;
@@ -138,6 +138,29 @@ pub struct Person {
 }
 
 /// Secondes Unix -> 'YYYY-MM-DD HH:MM:SS' (UTC).
+/// Dossiers à parcourir pour `asked` : un dossier déjà dans un dossier connu
+/// est remplacé par celui-ci, sinon ses photos seraient listées deux fois.
+pub fn roots_to_scan(asked: Vec<PathBuf>, known: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in asked {
+        let root = known.iter().find(|parent| is_within(&root, parent)).cloned().unwrap_or(root);
+        if !roots.iter().any(|kept| same_path(kept, &root)) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Comparaison sans tenir compte de la casse, comme le système de fichiers de Windows.
+fn is_within(path: &Path, root: &Path) -> bool {
+    let lower = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    lower(path).starts_with(&lower(root))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    is_within(a, b) && is_within(b, a)
+}
+
 pub fn format_timestamp(secs: i64) -> String {
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Algorithme « civil_from_days » de Howard Hinnant.
@@ -166,6 +189,13 @@ mod tests {
     fn formats_timestamps() {
         assert_eq!(format_timestamp(0), "1970-01-01 00:00:00");
         assert_eq!(format_timestamp(1_709_210_096), "2024-02-29 12:34:56");
+    }
+
+    #[test]
+    fn a_folder_inside_a_known_one_is_not_listed_twice() {
+        let known = [PathBuf::from(r"C:\Users\a\Pictures")];
+        let asked = [r"C:\Users\a\Pictures\NEF", r"c:\users\a\pictures", r"D:\Photos"].map(PathBuf::from).to_vec();
+        assert_eq!(roots_to_scan(asked, &known), [r"C:\Users\a\Pictures", r"D:\Photos"].map(PathBuf::from));
     }
 
     #[test]
