@@ -3833,6 +3833,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "const_format",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
