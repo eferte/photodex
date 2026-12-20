@@ -16,6 +16,7 @@ pub mod models;
 mod onnx;
 mod parallax_page;
 pub mod ocr;
+mod orientation;
 pub mod prefs;
 pub mod quality;
 mod raw;

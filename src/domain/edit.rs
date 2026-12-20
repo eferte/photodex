@@ -193,6 +193,14 @@ fn mirror(picture: &Picture) -> Picture {
     Picture { width: picture.width, height: picture.height, rgba }
 }
 
+/// `picture` pivotée de `quarter_turns` quarts de tour horaires.
+pub fn turned(mut picture: Picture, quarter_turns: u8) -> Picture {
+    for _ in 0..quarter_turns % 4 {
+        picture = rotate_clockwise(&picture);
+    }
+    picture
+}
+
 fn rotate_clockwise(picture: &Picture) -> Picture {
     let (w, h) = (picture.width as usize, picture.height as usize);
     let mut rgba = vec![0u8; picture.rgba.len()];

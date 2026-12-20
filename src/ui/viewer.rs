@@ -31,8 +31,11 @@ const MAX_ZOOM: f32 = 12.0;
 /// Côté minimal, en pixels d'écran, d'un cadre de visage tracé à la main.
 const MIN_DRAWN: f32 = 8.0;
 
+/// Nombre de prénoms proposés sous le champ du nom.
+const MAX_NAME_CHOICES: usize = 8;
+
 /// Visage dont on saisit le nom.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Naming {
     /// Visage déjà enregistré.
     Known(FaceId),
@@ -102,6 +105,13 @@ pub struct Viewer {
     /// Coins du cadre en cours de tracé, en pixels de la zone d'affichage.
     draft: Option<((f32, f32), (f32, f32))>,
     face_name: TextInput,
+    /// Prénoms proposés pour le visage à nommer, les plus probables d'abord,
+    /// avec leur ressemblance quand elle est connue.
+    name_choices: Vec<(String, Option<f32>)>,
+    /// Prénom de la liste sous le curseur du clavier.
+    name_choice: Option<usize>,
+    /// Vrai dès que le champ a été modifié : la liste suit alors ce qui est tapé.
+    name_typed: bool,
     pub(super) adjustments: Adjustments,
     /// Dernier message de l'éditeur (copie enregistrée, erreur).
     pub(super) message: Option<String>,
@@ -211,6 +221,9 @@ impl Viewer {
             drawing: false,
             draft: None,
             face_name: TextInput::new(cx),
+            name_choices: Vec::new(),
+            name_choice: None,
+            name_typed: false,
             adjustments: Adjustments::default(),
             message: None,
             focus: cx.focus_handle(),
@@ -707,6 +720,7 @@ impl Gallery {
         self.viewer.face_name.text.clear();
         self.viewer.naming = Some(Naming::Drawn(bounds));
         self.viewer.face_name.focus(window, cx);
+        self.load_name_choices(None, cx);
     }
 
     fn on_viewer_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -751,36 +765,102 @@ impl Gallery {
         self.viewer.face_name.text = name.unwrap_or_default();
         self.viewer.naming = Some(Naming::Known(face));
         self.viewer.face_name.focus(window, cx);
+        self.load_name_choices(Some(face), cx);
+        cx.notify();
+    }
+
+    /// Cherche en arrière-plan les prénoms à proposer pour le visage à nommer.
+    fn load_name_choices(&mut self, face: Option<FaceId>, cx: &mut Context<Self>) {
+        self.viewer.name_choices.clear();
+        self.viewer.name_choice = None;
+        self.viewer.name_typed = false;
+        let (naming, library) = (self.viewer.naming, self.library.clone());
+        Self::background(cx, move || library.likely_names(face), move |this, names, cx| {
+            if this.viewer.naming == naming {
+                this.viewer.name_choices = names.unwrap_or_default();
+                cx.notify();
+            }
+        });
+    }
+
+    /// Prénoms montrés sous le champ : les plus probables, puis, dès qu'on
+    /// tape, ceux qui contiennent ce qui est tapé.
+    fn offered_names(&self) -> Vec<(String, Option<f32>)> {
+        let typed = self.viewer.face_name.text.trim().to_lowercase();
+        let fits = |name: &str| !self.viewer.name_typed || name.to_lowercase().contains(&typed);
+        self.viewer.name_choices.iter().filter(|(name, _)| fits(name)).take(MAX_NAME_CHOICES).cloned().collect()
+    }
+
+    fn choose_name(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((name, _)) = self.offered_names().into_iter().nth(index) {
+            self.viewer.face_name.text = name;
+            self.submit_face_name(window, cx);
+        }
+    }
+
+    fn submit_face_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.viewer.naming.take() {
+            Some(Naming::Known(face)) => {
+                match self.library.name_face(face, &self.viewer.face_name.text) {
+                    Ok(()) => self.face_corrected(),
+                    Err(err) => self.report("L'enregistrement du nom", &err),
+                }
+                self.faces_changed(cx);
+            }
+            Some(Naming::Drawn(bounds)) => self.tag_drawn_face(bounds, cx),
+            None => {}
+        }
+        self.viewer.focus.focus(window, cx);
         cx.notify();
     }
 
     fn on_face_name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(naming) = self.viewer.naming else { return };
-        match self.viewer.face_name.on_key(event, cx) {
-            KeyOutcome::Submitted => match naming {
-                Naming::Known(face) => {
-                    if let Err(err) = self.library.name_face(face, &self.viewer.face_name.text) {
-                        self.report("L'enregistrement du nom", &err);
-                    }
-                    self.faces_changed(cx);
-                }
-                Naming::Drawn(bounds) => self.tag_drawn_face(bounds, cx),
-            },
-            KeyOutcome::Cancelled => {}
-            KeyOutcome::Edited => return cx.notify(),
-            KeyOutcome::Ignored => return,
+        if self.viewer.naming.is_none() {
+            return;
         }
-        self.viewer.naming = None;
-        self.viewer.focus.focus(window, cx);
-        cx.notify();
+        let key = event.keystroke.key.as_str();
+        // Haut et bas parcourent la liste des prénoms proposés.
+        if matches!(key, "down" | "up") {
+            let count = self.offered_names().len();
+            if count > 0 {
+                self.viewer.name_choice = Some(match (self.viewer.name_choice, key) {
+                    (None, "down") => 0,
+                    (None, _) => count - 1,
+                    (Some(at), "down") => (at + 1) % count,
+                    (Some(at), _) => (at + count - 1) % count,
+                });
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        if key == "enter"
+            && let Some((name, _)) = self.viewer.name_choice.and_then(|at| self.offered_names().into_iter().nth(at))
+        {
+            self.viewer.face_name.text = name;
+        }
+        match self.viewer.face_name.on_key(event, cx) {
+            KeyOutcome::Submitted => self.submit_face_name(window, cx),
+            KeyOutcome::Cancelled => {
+                self.viewer.naming = None;
+                self.viewer.focus.focus(window, cx);
+                cx.notify();
+            }
+            KeyOutcome::Edited => {
+                self.viewer.name_typed = true;
+                self.viewer.name_choice = None;
+                cx.notify();
+            }
+            KeyOutcome::Ignored => {}
+        }
     }
 
     /// « Ce n'est pas cette personne » : le visage en cours de nommage redevient
     /// celui d'un inconnu.
     fn detach_named_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Naming::Known(face)) = self.viewer.naming.take() {
-            if let Err(err) = self.catalog.detach_face(face) {
-                self.report("Le retrait", &err);
+            match self.catalog.detach_face(face) {
+                Ok(()) => self.face_corrected(),
+                Err(err) => self.report("Le retrait", &err),
             }
             self.faces_changed(cx);
         }
@@ -789,7 +869,7 @@ impl Gallery {
     }
 
     /// Recharge les visages de la photo affichée et le bandeau des personnes.
-    fn faces_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn faces_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.viewer.current {
             self.viewer.faces = self.catalog.faces_in(id).unwrap_or_default();
         }
@@ -806,8 +886,9 @@ impl Gallery {
         }
         let library = self.library.clone();
         Self::background(cx, move || library.tag_face(id, bounds, &name), move |this, tagged, cx| {
-            if let Err(err) = tagged {
-                this.report("L'enregistrement du visage", &err);
+            match tagged {
+                Ok(()) => this.face_corrected(),
+                Err(err) => this.report("L'enregistrement du visage", &err),
             }
             this.faces_changed(cx);
             cx.notify();
@@ -950,6 +1031,53 @@ impl Gallery {
         };
         // Sous la barre d'outils plutôt que dedans : elle n'a pas la place
         // d'accueillir un champ sans pousser ses boutons hors de la fenêtre.
+        let choices: Vec<_> = self
+            .offered_names()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, score))| {
+                div()
+                    .id(("name-choice", index))
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .when(self.viewer.name_choice == Some(index), |row| row.bg(rgb(0x2f4f7f)))
+                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose_name(index, window, cx)))
+                    .child(name)
+                    .children(score.map(|score| {
+                        div().text_xs().text_color(rgb(0x909090)).child(format!("{:.0} %", score.max(0.0) * 100.0))
+                    }))
+            })
+            .collect();
+        // Dessinée en dernier, pour passer devant la photo ; elle arrête les
+        // clics, qui sinon déplaceraient la photo dessous.
+        let choices = (!choices.is_empty()).then(|| {
+            gpui::deferred(
+                div()
+                    .id("name-choices")
+                    .occlude()
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .right_0()
+                    .mt_1()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x1e1e1e))
+                    .role(gpui::Role::ListBox)
+                    .aria_label("Prénoms proposés")
+                    .children(choices),
+            )
+        });
         let naming = self.viewer.naming.is_some().then(|| {
             div()
                 .id("naming-bar")
@@ -964,12 +1092,18 @@ impl Gallery {
                 .gap_2()
                 .py_2()
                 .bg(gpui::rgba(0x000000c0))
-.child("Qui est-ce ?").child(
-                self.viewer
-                    .face_name
-                    .render("face-name", "Prénom", window)
-                    .on_key_down(cx.listener(Self::on_face_name_key)),
-            )
+                .child("Qui est-ce ?")
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            self.viewer
+                                .face_name
+                                .render("face-name", "Prénom", window)
+                                .on_key_down(cx.listener(Self::on_face_name_key)),
+                        )
+                        .children(choices),
+                )
             .children(named.map(|name| {
                 // Un vrai bouton : une ligne, à sa taille, avec bord et survol.
                 div()

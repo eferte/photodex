@@ -1,8 +1,8 @@
-//! Menu contextuel d'une vignette : clic droit, touche Menu ou Maj+F10.
+//! Menu contextuel d'une vignette ou d'un portrait : clic droit, touche Menu ou Maj+F10.
 
 use super::Gallery;
 use super::clipboard::{self, Pasteable};
-use crate::domain::MediaId;
+use crate::domain::{MediaId, PersonId};
 use gpui::{
     Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Point, Window, anchored, deferred, div, point, prelude::*, px,
     rgb,
@@ -21,13 +21,25 @@ enum Command {
     Favourite,
     Similar,
     NotOnPhoto,
+    /// La personne filtrée est en fait celle de ce rang dans `PhotoMenu::others`.
+    IsRather(usize),
+    TurnLeft,
+    TurnRight,
     Reindex,
     Trash,
+    ShowPerson,
+    RenamePerson,
+    DropPerson,
+    RestorePerson,
 }
 
 pub(super) struct PhotoMenu {
     /// Photos visées : la photo du clic, ou toutes les cochées si elle en fait partie.
     ids: Vec<MediaId>,
+    /// Personne visée, quand le menu est celui d'un portrait du bandeau.
+    person: Option<PersonId>,
+    /// Prénoms proposés à la place de la personne filtrée, les plus ressemblants d'abord.
+    others: Vec<String>,
     at: Point<Pixels>,
     commands: Vec<Command>,
     cursor: usize,
@@ -61,11 +73,37 @@ impl Gallery {
                 commands.push(Command::NotOnPhoto);
             }
         }
-        commands.extend([Command::Reindex, Command::Trash]);
+        let others = self.other_names(&ids);
+        commands.extend((0..others.len()).map(Command::IsRather));
+        commands.extend([Command::TurnLeft, Command::TurnRight, Command::Reindex, Command::Trash]);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.menu = Some(PhotoMenu { ids, at, commands, cursor: 0, focus });
+        self.menu = Some(PhotoMenu { ids, person: None, others, at, commands, cursor: 0, focus });
         cx.notify();
+    }
+
+    pub(super) fn open_person_menu(&mut self, index: usize, id: PersonId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.people.cursor = index;
+        let commands = if self.people.trash_view {
+            vec![Command::RestorePerson]
+        } else {
+            vec![Command::ShowPerson, Command::RenamePerson, Command::DropPerson]
+        };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.menu = Some(PhotoMenu { ids: Vec::new(), person: Some(id), others: Vec::new(), at, commands, cursor: 0, focus });
+        cx.notify();
+    }
+
+    /// Ouvre le menu du portrait sous le curseur du bandeau, au milieu de celui-ci.
+    pub(super) fn open_person_menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.people.cursor;
+        let Some(id) = self.people.list.get(index).map(|person| person.id) else { return };
+        let at = match self.people.scroll.bounds_for_item(index) {
+            Some(bounds) => bounds.center(),
+            None => self.people.scroll.bounds().center(),
+        };
+        self.open_person_menu(index, id, at, window, cx);
     }
 
     /// Ouvre le menu de la vignette sous le curseur, au milieu de celle-ci.
@@ -80,15 +118,24 @@ impl Gallery {
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            self.grid.focus.focus(window, cx);
+        if let Some(menu) = self.menu.take() {
+            let back = if menu.person.is_some() { &self.people.focus } else { &self.grid.focus };
+            back.focus(window, cx);
             cx.notify();
         }
     }
 
-    fn label(&self, command: Command, ids: &[MediaId]) -> String {
+    fn label(&self, command: Command, menu: &PhotoMenu) -> String {
+        let ids = &menu.ids;
         let many = ids.len() > 1;
+        let named = || self.people.list.iter().any(|person| Some(person.id) == menu.person && person.name.is_some());
         match command {
+            Command::ShowPerson if self.people.selected == menu.person => "Revenir à toutes les photos".into(),
+            Command::ShowPerson => "Voir ses photos".into(),
+            Command::RenamePerson if named() => "Renommer…".into(),
+            Command::RenamePerson => "Donner un prénom…".into(),
+            Command::DropPerson => "Ne plus proposer cette personne".into(),
+            Command::RestorePerson => "Proposer de nouveau cette personne".into(),
             Command::Open => "Ouvrir".into(),
             Command::OpenWith => "Ouvrir avec l'application par défaut".into(),
             Command::Reveal => "Afficher dans le dossier".into(),
@@ -104,6 +151,18 @@ impl Gallery {
                 let name = self.filtered_person().and_then(|person| person.name.clone());
                 format!("{} n'est pas sur cette photo", name.unwrap_or_else(|| "Cette personne".into()))
             }
+            Command::IsRather(rank) => {
+                let other = menu.others.get(rank).map(String::as_str).unwrap_or_default();
+                let photos = if many { format!(" ({} photos)", ids.len()) } else { String::new() };
+                match self.filtered_person().and_then(|person| person.name.as_deref()) {
+                    Some(name) => format!("Ce n'est pas {name}, c'est {other}{photos}"),
+                    None => format!("C'est {other}{photos}"),
+                }
+            }
+            Command::TurnLeft if many => format!("Pivoter les {} photos à gauche", ids.len()),
+            Command::TurnLeft => "Pivoter à gauche".into(),
+            Command::TurnRight if many => format!("Pivoter les {} photos à droite", ids.len()),
+            Command::TurnRight => "Pivoter à droite".into(),
             Command::Reindex if many => format!("Réindexer les {} photos", ids.len()),
             Command::Reindex => "Réindexer".into(),
             Command::Trash if many => format!("Mettre les {} photos à la corbeille…", ids.len()),
@@ -113,6 +172,19 @@ impl Gallery {
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.take() else { return };
+        if let Some(person) = menu.person {
+            self.people.focus.focus(window, cx);
+            match command {
+                Command::ShowPerson => self.toggle_person(person, window, cx),
+                Command::RenamePerson => {
+                    self.show_person(Some(person), cx);
+                    self.people.name.focus(window, cx);
+                }
+                Command::DropPerson | Command::RestorePerson => self.trash_person(person, cx),
+                _ => {}
+            }
+            return cx.notify();
+        }
         self.grid.focus.focus(window, cx);
         let ids = menu.ids;
         let first = ids[0];
@@ -126,10 +198,51 @@ impl Gallery {
             Command::Favourite => self.toggle_favourite(ids, cx),
             Command::Similar => self.set_scope(super::scope::Scope::Similar(first), cx),
             Command::NotOnPhoto => self.not_on_photo(first, cx),
+            Command::IsRather(rank) => {
+                if let Some(other) = menu.others.get(rank) {
+                    self.is_rather(&ids, other, cx);
+                }
+            }
+            Command::TurnLeft => self.turn(ids, 3, cx),
+            Command::TurnRight => self.turn(ids, 1, cx),
             Command::Reindex => self.reindex(ids, cx),
             Command::Trash => self.ask_trash_of(ids, window, cx),
+            Command::ShowPerson | Command::RenamePerson | Command::DropPerson | Command::RestorePerson => {}
         }
         cx.notify();
+    }
+
+    /// Prénoms à proposer à la place de la personne filtrée pour ces photos :
+    /// les autres personnes nommées, les plus ressemblantes d'abord.
+    fn other_names(&self, ids: &[MediaId]) -> Vec<String> {
+        const OFFERED: usize = 5;
+        let Some(person) = self.filtered_person() else { return Vec::new() };
+        let Ok(faces) = self.catalog.person_faces_on(person.id, ids) else { return Vec::new() };
+        let Some(&face) = faces.first() else { return Vec::new() };
+        let names = self.library.likely_names(Some(face)).unwrap_or_default();
+        names.into_iter().map(|(name, _)| name).filter(|name| Some(name) != person.name.as_ref()).take(OFFERED).collect()
+    }
+
+    fn turn(&mut self, ids: Vec<MediaId>, quarter_turns: u8, cx: &mut Context<Self>) {
+        self.notice = Some(format!("Rotation : {} en cours…", super::words::count(ids.len(), "photo")));
+        let library = self.library.clone();
+        let done = ids.clone();
+        Self::background(cx, move || library.turn(&ids, quarter_turns), move |this, result, cx| {
+            match result {
+                Ok(written) => {
+                    this.thumbs.forget(&done);
+                    let turned = super::words::count(done.len(), "photo pivotée");
+                    let kept = done.len() - written;
+                    this.notice = Some(match (written, kept) {
+                        (_, 0) => format!("{turned}. La rotation est écrite dans le fichier, sans toucher aux pixels."),
+                        (0, _) => format!("{turned}. Le fichier n'est pas modifié (RAW, format sans orientation ou fichier protégé) : Photodex garde la rotation."),
+                        _ => format!("{turned} : {written} dans leur fichier, {kept} gardées par Photodex sans modifier le fichier (RAW, format sans orientation ou fichier protégé)."),
+                    });
+                }
+                Err(err) => this.report("La rotation", &err),
+            }
+            this.reload(cx);
+        });
     }
 
     /// Refait vignette et analyses, utile quand une vignette reste grise.
@@ -225,9 +338,9 @@ impl Gallery {
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = self.menu.as_ref()?;
         let items = menu.commands.iter().enumerate().map(|(position, &command)| {
-            let label = self.label(command, &menu.ids);
+            let label = self.label(command, menu);
             let key = match command {
-                Command::Open => "Entrée",
+                Command::Open | Command::ShowPerson => "Entrée",
                 Command::Copy => "Ctrl+C",
                 Command::Paste => "Ctrl+V",
                 Command::Favourite => "F",
@@ -235,7 +348,11 @@ impl Gallery {
                 Command::Trash => "Suppr",
                 _ => "",
             };
-            let gap = matches!(command, Command::Copy | Command::Favourite | Command::Trash) && position > 0;
+            let gap = matches!(
+                command,
+                Command::Copy | Command::Favourite | Command::TurnLeft | Command::Trash | Command::DropPerson
+            )
+                && position > 0;
             div()
                 .id(("menu-item", position))
                 .role(gpui::Role::MenuItem)
@@ -275,7 +392,7 @@ impl Gallery {
             .on_key_down(cx.listener(Self::on_menu_key))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
             .role(gpui::Role::Menu)
-            .aria_label("Actions sur la photo")
+            .aria_label(if menu.person.is_some() { "Actions sur la personne" } else { "Actions sur la photo" })
             .occlude()
             .min_w(px(260.0))
             .flex()

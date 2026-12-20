@@ -8,7 +8,7 @@ use crate::domain::timeline::{self, Event};
 use gpui::{Context, KeyDownEvent, ScrollStrategy, Window, div, prelude::*, px, rgb, rgba};
 
 /// Largeur de la frise et de la liste des événements.
-pub(super) const TIMELINE_WIDTH: f32 = 64.0;
+pub(super) const TIMELINE_WIDTH: f32 = 56.0;
 pub(super) const EVENTS_WIDTH: f32 = 250.0;
 
 /// Réglage qui garde le nom donné à un événement.
@@ -86,6 +86,10 @@ impl Gallery {
         let mut year = None;
         let mut entries = Vec::new();
         for (i, month) in self.timeline.months.iter().enumerate() {
+            // Le mois en cours change (clavier, clic) : la frise défile pour le montrer.
+            if current == Some(i) && self.timeline.followed.replace(current) != current {
+                self.timeline.months_scroll.scroll_to_item(entries.len());
+            }
             if year != Some(month.year) {
                 year = Some(month.year);
                 entries.push(div().pt_2().font_weight(gpui::FontWeight::BOLD).child(month.year.to_string()).into_any_element());
@@ -115,7 +119,9 @@ impl Gallery {
                 .flex_none()
                 .h_full()
                 .overflow_y_scroll()
-                .px_1()
+                .track_scroll(&self.timeline.months_scroll)
+                .pl_1()
+                .pr(px(10.0))
                 .flex()
                 .flex_col()
                 .text_xs()

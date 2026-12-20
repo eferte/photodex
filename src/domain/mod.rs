@@ -73,6 +73,9 @@ pub struct Media {
     pub id: MediaId,
     pub path: PathBuf,
     pub kind: MediaKind,
+    /// Quarts de tour horaires demandés par l'utilisateur, de 0 à 3 ; le
+    /// fichier reste tel quel.
+    pub turns: u8,
     /// Vignette JPEG déjà calculée ; fournie seulement aux analyseurs qui la
     /// demandent ([`ports::Analyzer::uses_thumbnail`]).
     pub thumbnail: Option<Vec<u8>>,

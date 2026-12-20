@@ -1,4 +1,4 @@
-use super::imaging::{fit_within, working};
+use super::imaging::{fit_within, working_of};
 use crate::domain::ports::Analyzer;
 use crate::domain::{Finding, Media, MediaKind};
 
@@ -20,7 +20,7 @@ impl Analyzer for Thumbnailer {
         if media.kind != MediaKind::Image {
             return Vec::new();
         }
-        let Some(working) = working(&media.path) else { return Vec::new() };
+        let Some(working) = working_of(media) else { return Vec::new() };
         let (width, height) = working.original;
         let mut findings = vec![Finding::Dimensions { width, height }];
         let image = &working.image;

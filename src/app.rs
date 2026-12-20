@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 const BATCH: usize = 64;
 /// Nombre de lots entre deux regroupements de visages.
@@ -45,6 +45,25 @@ pub struct Progress {
     pub done: usize,
     /// Nombre d'indexations en cours.
     pub active: usize,
+}
+
+/// Ce qu'un réexamen a changé chez une personne.
+pub struct Reviewed {
+    pub name: Option<String>,
+    /// Nombre de visages partis, par personne d'arrivée.
+    pub moved: Vec<(Option<String>, usize)>,
+}
+
+/// De quoi juger les seuils du regroupement des visages.
+pub struct FaceReport {
+    /// Paires de personnes nommées aux visages moyens les plus proches.
+    pub nearest: Vec<(String, String, f32)>,
+    /// Nombre de visages retirés d'une personne par l'utilisateur.
+    pub refusals: usize,
+    /// Score de ceux qu'on peut comparer aux visages confirmés de la personne.
+    pub refused: Vec<f32>,
+    /// Score de chaque visage confirmé face aux autres de sa personne.
+    pub confirmed: Vec<f32>,
 }
 
 /// Ce qui lit les photos pour les rendre retrouvables.
@@ -93,6 +112,10 @@ pub struct Library {
     search_index: Mutex<Option<(usize, Arc<SearchIndex>)>>,
     indexing: Mutex<()>,
     counts: Counts,
+    /// Réexamen demandé pendant une indexation : elle s'en charge au lot suivant.
+    review_due: AtomicBool,
+    /// Réexamens terminés, pas encore annoncés.
+    reviewed: Mutex<Vec<Reviewed>>,
 }
 
 impl Library {
@@ -119,6 +142,8 @@ impl Library {
             search_index: Mutex::new(None),
             indexing: Mutex::new(()),
             counts: Counts::default(),
+            review_due: AtomicBool::new(false),
+            reviewed: Mutex::new(Vec::new()),
         })
     }
 
@@ -257,7 +282,7 @@ impl Library {
 
     /// La photo d'origine en pleine résolution, gomme et retouches appliquées.
     fn edited(&self, id: MediaId, strokes: &[Stroke], smart: bool, adjustments: &Adjustments) -> Result<Picture> {
-        let original = self.images.load(&self.catalog()?.media_path(id)?, u32::MAX)?;
+        let original = self.picture(id, u32::MAX)?;
         Ok(edit::apply(&self.erase(&original, strokes, smart)?, adjustments))
     }
 
@@ -519,6 +544,15 @@ impl Library {
         self.catalog()?.remove_root(path)
     }
 
+    /// Efface visages, personnes, noms et corrections, puis relance la
+    /// détection des visages sur toutes les photos.
+    pub fn reset_faces(self: &Arc<Self>) -> Result<()> {
+        self.catalog()?.reset_faces()?;
+        self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.refresh();
+        Ok(())
+    }
+
     /// Fait recalculer les résultats d'un analyseur pour toute la bibliothèque.
     pub fn recompute(self: &Arc<Self>, analyzer: &str) -> Result<()> {
         self.catalog()?.forget_analysis(analyzer)?;
@@ -528,7 +562,9 @@ impl Library {
 
     /// Image d'un média pour la visionneuse, réduite à `max_side` pixels de côté.
     pub fn picture(&self, id: MediaId, max_side: u32) -> Result<Picture> {
-        self.images.load(&self.catalog()?.media_path(id)?, max_side)
+        let catalog = self.catalog()?;
+        let upright = self.images.load(&catalog.media_path(id)?, max_side)?;
+        Ok(edit::turned(upright, catalog.media_turns(id)?))
     }
 
     /// Enregistre et nomme un visage que l'utilisateur a entouré à la main
@@ -540,7 +576,10 @@ impl Library {
         // la corbeille, donc sans cadre) est nommé tel quel, avec tout son groupe.
         let id = match catalog.face_at(media, bounds)? {
             Some(known) => known,
-            None => catalog.add_face(media, &reader.face_in(&catalog.media_path(media)?, bounds)?)?,
+            None => {
+                let face = reader.face_in(&catalog.media_path(media)?, catalog.media_turns(media)?, bounds)?;
+                catalog.add_face(media, &face)?
+            }
         };
         catalog.name_face(id, name)?;
         // Les groupes d'inconnus qui lui ressemblent nettement le rejoignent.
@@ -553,6 +592,87 @@ impl Library {
         let mut catalog = self.catalog()?;
         catalog.name_face(face, name)?;
         merge_lookalikes(catalog.as_mut())
+    }
+
+    /// Réexamine les personnes que l'utilisateur a corrigées. Une indexation
+    /// en cours s'en charge elle-même, à la fin du lot qu'elle traite.
+    pub fn review(&self) -> Result<()> {
+        let _turn = match self.indexing.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.review_due.store(true, Relaxed);
+                return Ok(());
+            }
+        };
+        self.review_waiting(self.catalog()?.as_mut())
+    }
+
+    /// Prénoms à proposer pour un visage : toutes les personnes nommées, de
+    /// la plus à la moins ressemblante à `face` avec leur ressemblance, puis
+    /// les autres, les plus photographiées d'abord. Sans `face` (cadre tracé
+    /// à la main, pas encore lu), seulement ce dernier ordre.
+    pub fn likely_names(&self, face: Option<crate::domain::FaceId>) -> Result<Vec<(String, Option<f32>)>> {
+        let catalog = self.catalog()?;
+        let mut named: Vec<(PersonId, String)> =
+            catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
+        let print = match face {
+            Some(face) => catalog.face_print(face)?,
+            None => None,
+        };
+        let Some(print) = print else {
+            return Ok(named.into_iter().map(|(_, name)| (name, None)).collect());
+        };
+        let mut names = Vec::with_capacity(named.len());
+        for (person, score) in Groups::new(catalog.assigned_faces(false)?).ranked(&print) {
+            if let Some(at) = named.iter().position(|(id, _)| *id == person) {
+                names.push((named.remove(at).1, Some(score)));
+            }
+        }
+        names.extend(named.into_iter().map(|(_, name)| (name, None)));
+        Ok(names)
+    }
+
+    /// Mesure le regroupement des visages sur ce que l'utilisateur a nommé et corrigé.
+    pub fn face_report(&self) -> Result<FaceReport> {
+        let catalog = self.catalog()?;
+        let names: std::collections::HashMap<PersonId, String> =
+            catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
+        let named: HashSet<PersonId> = names.keys().copied().collect();
+        let nearest = Groups::new(catalog.assigned_faces(false)?)
+            .nearest(&named, 10)
+            .into_iter()
+            .map(|(a, b, score)| (names[&a].clone(), names[&b].clone(), score))
+            .collect();
+        let refusals = catalog.refused_faces()?;
+        let (refused, confirmed) = crate::domain::faces::calibrate(&catalog.confirmed_faces()?, &refusals);
+        Ok(FaceReport { nearest, refusals: refusals.len(), refused, confirmed })
+    }
+
+    /// Les réexamens terminés depuis le dernier appel.
+    pub fn take_reviewed(&self) -> Vec<Reviewed> {
+        std::mem::take(&mut *self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn review_waiting(&self, catalog: &mut dyn Catalog) -> Result<()> {
+        self.review_due.store(false, Relaxed);
+        for person in catalog.reviews_waiting()? {
+            let review = catalog.review_of(person)?;
+            let moves = review.moves();
+            catalog.assign_faces(&moves)?;
+            catalog.finish_review(person, review.stamp)?;
+            let moved: Vec<(Option<String>, usize)> = review
+                .rivals
+                .iter()
+                .map(|rival| (rival.name.clone(), moves.iter().filter(|(_, to)| *to == rival.person).count()))
+                .filter(|(_, count)| *count > 0)
+                .collect();
+            if !moved.is_empty() {
+                let mut reviewed = self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                reviewed.push(Reviewed { name: review.name, moved });
+            }
+        }
+        Ok(())
     }
 
     /// Enregistre, à côté de l'original, une copie JPEG en pleine définition
@@ -573,15 +693,15 @@ impl Library {
 
     /// Autres groupes de visages qui ressemblent à `person`, du plus au moins
     /// ressemblant : des candidats à fusionner avec elle.
-    pub fn similar_people(&self, person: PersonId) -> Result<Vec<PersonId>> {
+    pub fn similar_people(&self, person: PersonId) -> Result<Vec<crate::domain::Person>> {
         let catalog = self.catalog()?;
         let named = protected_people(catalog.as_ref())?;
-        // Seulement des personnes proposées dans le bandeau : pas les groupes
-        // cachés parce que trop flous.
-        let shown: HashSet<PersonId> = catalog.people(false)?.into_iter().map(|p| p.id).collect();
-        let mut similar = Groups::new(catalog.assigned_faces(false)?).similar_to(person, &named);
-        similar.retain(|id| shown.contains(id));
-        Ok(similar)
+        // Visages isolés compris, pour pouvoir les rattacher d'un clic ; les
+        // groupes trop flous restent cachés.
+        let mut offered: std::collections::HashMap<PersonId, crate::domain::Person> =
+            catalog.mergeable_people()?.into_iter().map(|person| (person.id, person)).collect();
+        let similar = Groups::new(catalog.assigned_faces(false)?).similar_to(person, &named);
+        Ok(similar.into_iter().filter_map(|id| offered.remove(&id)).collect())
     }
 
     /// Médias qui correspondent à `query`, les meilleurs d'abord.
@@ -647,6 +767,27 @@ impl Library {
     }
 
     /// Réanalyse ces médias, vignette comprise, sans parcourir les dossiers ; attend la fin.
+    /// Pivote ces photos de `quarter_turns` quarts de tour horaires de plus,
+    /// puis refait leurs vignettes et analyses. La rotation est écrite dans
+    /// le fichier quand son format le permet ; sinon l'index la garde. Rend le
+    /// nombre de fichiers écrits.
+    pub fn turn(&self, ids: &[MediaId], quarter_turns: u8) -> Result<usize> {
+        let mut written = 0;
+        {
+            // Une indexation en cours écrirait des vignettes à l'ancienne orientation.
+            let _turn = self.indexing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut catalog = self.catalog()?;
+            for id in ids {
+                // Fichier protégé ou illisible : il reste intact et l'index garde la rotation.
+                let in_file = self.images.turn(&catalog.media_path(*id)?, quarter_turns).unwrap_or(false);
+                catalog.turn_media(&[*id], quarter_turns, in_file)?;
+                written += in_file as usize;
+            }
+        }
+        self.index(Some(Vec::new()))?;
+        Ok(written)
+    }
+
     pub fn reindex(&self, ids: &[MediaId]) -> Result<()> {
         self.catalog()?.forget_media(ids)?;
         self.index(Some(Vec::new()))
@@ -767,6 +908,9 @@ impl Library {
         }
         group_faces(catalog.as_mut())?;
         merge_lookalikes(catalog.as_mut())?;
+        // Les nouveaux visages des personnes déjà corrigées suivent la même règle.
+        catalog.review_corrected()?;
+        self.review_waiting(catalog.as_mut())?;
         let in_service: Vec<&str> = self.readers.analyzers.iter().map(|analyzer| analyzer.name()).collect();
         catalog.prune(&in_service)
     }
@@ -836,6 +980,9 @@ impl Library {
             if n % GROUP_EVERY == GROUP_EVERY - 1 {
                 group_faces(catalog)?;
             }
+            if self.review_due.load(Relaxed) {
+                self.review_waiting(catalog)?;
+            }
         }
         Ok(())
     }
@@ -866,6 +1013,9 @@ impl Library {
                 .collect();
             catalog.record(name, version, results)?;
             self.counts.done.fetch_add(size, Relaxed);
+            if self.review_due.load(Relaxed) {
+                self.review_waiting(catalog)?;
+            }
         }
     }
 }
@@ -956,6 +1106,9 @@ mod tests {
         }
         fn details(&self, _: &Path) -> Vec<(String, String)> {
             Vec::new()
+        }
+        fn turn(&self, _: &Path, _: u8) -> Result<bool> {
+            Ok(false)
         }
         fn save_jpeg(&self, _: &Picture, path: &Path) -> Result<()> {
             self.save_png(&Picture { width: 0, height: 0, rgba: Vec::new() }, path)
@@ -1094,6 +1247,67 @@ mod tests {
         assert_eq!(second, Path::new("/photos/a_detoure2.png"));
         // L'original est toujours là, et rien n'a été écrasé.
         assert!(disk.is_available(Path::new("/photos/a.jpg")));
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn a_correction_takes_the_lookalikes_along() {
+        let (library, _, index) = library("reexamen", Fake::default());
+        let mut catalog = library.catalog().unwrap();
+        let paulette = catalog.create_person().unwrap();
+        let mut face = |media, x: f32, embedding: [f32; 2]| {
+            let face = crate::domain::Face { bounds: [x, 0.0, 0.1, 0.1], embedding: embedding.to_vec(), crop: vec![] };
+            let id = catalog.add_face(media, &face).unwrap();
+            catalog.assign_faces(&[(id, paulette)]).unwrap();
+            id
+        };
+        let (zoe, _) = (face(1, 0.0, [0.0, 1.0]), face(1, 0.5, [1.0, 0.0]));
+        let (lookalike, _) = (face(2, 0.0, [0.1, 0.995]), face(2, 0.5, [1.0, 0.0]));
+        catalog.name_person(paulette, "Paulette").unwrap();
+
+        library.name_face(zoe, "Zoé").unwrap();
+        library.review().unwrap();
+
+        let reviewed = library.take_reviewed();
+        assert_eq!(reviewed.len(), 1);
+        assert_eq!(reviewed[0].name.as_deref(), Some("Paulette"));
+        assert_eq!(reviewed[0].moved, [(Some("Zoé".to_string()), 1)]);
+        let names = |media| -> Vec<(i64, Option<String>)> {
+            catalog.faces_in(media).unwrap().into_iter().map(|tag| (tag.id, tag.name)).collect()
+        };
+        assert!(names(2).contains(&(lookalike, Some("Zoé".into()))));
+        assert_eq!(names(1).iter().filter(|(_, name)| name.as_deref() == Some("Paulette")).count(), 1);
+        assert!(catalog.reviews_waiting().unwrap().is_empty());
+        // Un second passage ne trouve plus rien à déplacer.
+        catalog.review_corrected().unwrap();
+        library.review().unwrap();
+        assert!(library.take_reviewed().is_empty());
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn a_lone_face_is_offered_and_confirmed_when_merged() {
+        let (library, _, index) = library("isoles", Fake::default());
+        let mut catalog = library.catalog().unwrap();
+        let mut person = |faces: &[(MediaId, [f32; 2])]| {
+            let person = catalog.create_person().unwrap();
+            for (media, embedding) in faces {
+                let face = crate::domain::Face { bounds: [0.0, 0.0, 0.1, 0.1], embedding: embedding.to_vec(), crop: vec![] };
+                let id = catalog.add_face(*media, &face).unwrap();
+                catalog.assign_faces(&[(id, person)]).unwrap();
+            }
+            person
+        };
+        let group = person(&[(1, [1.0, 0.0]), (2, [1.0, 0.0])]);
+        let lone = person(&[(1, [0.9, 0.436])]);
+        let stranger = person(&[(2, [0.0, 1.0])]);
+
+        let offered: Vec<PersonId> = library.similar_people(group).unwrap().into_iter().map(|person| person.id).collect();
+        assert!(offered.contains(&lone) && !offered.contains(&stranger));
+        assert!(catalog.confirmed_faces().unwrap().is_empty());
+        catalog.merge_persons(lone, group, true).unwrap();
+        let confirmed: Vec<PersonId> = catalog.confirmed_faces().unwrap().into_iter().map(|(person, _)| person).collect();
+        assert_eq!(confirmed, [group]);
         std::fs::remove_file(index).ok();
     }
 

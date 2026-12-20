@@ -1,6 +1,6 @@
 //! Analyseur de qualité : netteté et luminosité de chaque photo.
 
-use super::imaging::{fit_within, working};
+use super::imaging::{fit_within, working_of};
 use crate::domain::faces::sharpness;
 use crate::domain::ports::Analyzer;
 use crate::domain::{Finding, Media, MediaKind};
@@ -27,7 +27,7 @@ impl Analyzer for Quality {
         if media.kind != MediaKind::Image {
             return Vec::new();
         }
-        let Some(working) = working(&media.path) else { return Vec::new() };
+        let Some(working) = working_of(media) else { return Vec::new() };
         let (w, h) = fit_within(working.image.width(), working.image.height(), SIDE);
         let small = image::imageops::resize(&working.image, w, h, image::imageops::FilterType::Triangle);
         let gray = image::DynamicImage::ImageRgb8(small).into_luma8();

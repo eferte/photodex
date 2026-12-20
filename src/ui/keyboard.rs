@@ -157,23 +157,42 @@ impl Gallery {
             "enter" | "space" => {
                 if let Some(person) = self.people.list.get(cursor) {
                     self.toggle_person(person.id, window, cx);
-                    // Le champ du nom prend la main ; on la rend au bandeau
-                    // pour continuer à parcourir.
-                    self.people.focus.focus(window, cx);
                 }
                 return cx.stop_propagation();
             }
-            "delete" | "backspace" => {
-                // Comme à la souris : seule la personne choisie peut être écartée.
+            // Seule la personne choisie peut être écartée. Retour arrière ne
+            // le fait pas : on le tape par habitude en corrigeant un nom.
+            "delete" => {
                 if let Some(person) = self.people.list.get(cursor).filter(|person| self.people.selected == Some(person.id) || self.people.trash_view) {
                     self.trash_person(person.id, cx);
                 }
                 return cx.stop_propagation();
             }
-            _ => return,
+            "menu" => {
+                self.open_person_menu_at_cursor(window, cx);
+                return cx.stop_propagation();
+            }
+            "f10" if event.keystroke.modifiers.shift => {
+                self.open_person_menu_at_cursor(window, cx);
+                return cx.stop_propagation();
+            }
+            _ => {
+                if self.type_name(event, window, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
         };
         self.people.cursor = target.min(last);
         self.people.scroll.scroll_to_item(self.people.cursor);
+        // Une personne est choisie : le choix suit le curseur.
+        if self.people.selected.is_some()
+            && let Some(person) = self.people.list.get(self.people.cursor)
+            && self.people.selected != Some(person.id)
+        {
+            self.show_person(Some(person.id), cx);
+        }
         cx.stop_propagation();
         cx.notify();
     }

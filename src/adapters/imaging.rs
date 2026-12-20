@@ -1,6 +1,6 @@
 //! Décodage des fichiers image, pour les analyseurs et pour l'affichage.
 
-use crate::domain::Picture;
+use crate::domain::{Media, Picture};
 use crate::domain::ports::ImageFiles;
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
@@ -22,13 +22,30 @@ pub struct Working {
 thread_local! {
     /// Dernière image de travail décodée par ce fil. Les analyseurs d'un même
     /// média s'enchaînent sur le même fil : le fichier n'est lu qu'une fois.
-    static LAST: RefCell<Option<(PathBuf, Rc<Working>)>> = const { RefCell::new(None) };
+    static LAST: RefCell<Option<(Key, Rc<Working>)>> = const { RefCell::new(None) };
 }
 
 /// Image de travail de `path`, redressée. `None` si le fichier est illisible.
+#[cfg(test)]
 pub fn working(path: &Path) -> Option<Rc<Working>> {
+    working_turned(path, 0)
+}
+
+/// Image de travail de `media`, redressée puis pivotée comme l'utilisateur l'a demandé.
+pub fn working_of(media: &Media) -> Option<Rc<Working>> {
+    working_turned(&media.path, media.turns)
+}
+
+/// Rotations écrites dans des fichiers depuis le lancement : une image gardée
+/// en mémoire avant l'une d'elles est relue.
+static TURNS_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type Key = (PathBuf, u64, u8);
+
+fn working_turned(path: &Path, turns: u8) -> Option<Rc<Working>> {
+    let key: Key = (path.to_path_buf(), TURNS_WRITTEN.load(std::sync::atomic::Ordering::Relaxed), turns);
     let cached = LAST.with_borrow(|last| match last {
-        Some((cached, working)) if cached == path => Some(working.clone()),
+        Some((cached, working)) if *cached == key => Some(working.clone()),
         _ => None,
     });
     if cached.is_some() {
@@ -36,12 +53,34 @@ pub fn working(path: &Path) -> Option<Rc<Working>> {
     }
     // Le cache n'est pas emprunté pendant le décodage : celui-ci peut céder la
     // main à une autre tâche du même fil, qui viendrait le consulter.
-    let working = Rc::new(decode_reduced(path).or_else(|| {
+    let upright = decode_reduced(path).or_else(|| {
         let image = decode(path)?;
         Some(Working { original: (image.width(), image.height()), image: image.into_rgb8() })
-    })?);
-    LAST.set(Some((path.to_path_buf(), working.clone())));
+    })?;
+    let working = Rc::new(turn(upright, turns));
+    LAST.set(Some((key, working.clone())));
     Some(working)
+}
+
+fn turn(working: Working, turns: u8) -> Working {
+    let Working { image, original: (width, height) } = working;
+    match turns % 4 {
+        1 => Working { image: image::imageops::rotate90(&image), original: (height, width) },
+        2 => Working { image: image::imageops::rotate180(&image), original: (width, height) },
+        3 => Working { image: image::imageops::rotate270(&image), original: (height, width) },
+        _ => Working { image, original: (width, height) },
+    }
+}
+
+/// Comme [`decode`], puis pivotée de `turns` quarts de tour horaires.
+pub fn decode_turned(path: &Path, turns: u8) -> Option<DynamicImage> {
+    let image = decode(path)?;
+    Some(match turns % 4 {
+        1 => image.rotate90(),
+        2 => image.rotate180(),
+        3 => image.rotate270(),
+        _ => image,
+    })
 }
 
 /// Nombre de points au-delà duquel une image n'est pas décodée : le double
@@ -150,6 +189,12 @@ impl ImageFiles for LocalImages {
         };
         let rgba = image.into_rgba8();
         Ok(Picture { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+    }
+
+    fn turn(&self, path: &Path, quarter_turns: u8) -> Result<bool> {
+        let written = super::orientation::turn(path, quarter_turns);
+        TURNS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        written
     }
 
     fn details(&self, path: &Path) -> Vec<(String, String)> {

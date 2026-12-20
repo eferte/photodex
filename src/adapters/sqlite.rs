@@ -1,4 +1,4 @@
-use crate::domain::faces::{BLURRY, KnownFace, overlap};
+use crate::domain::faces::{BLURRY, KnownFace, Placed, Review, Rival, overlap};
 use crate::domain::ports::Catalog;
 use crate::domain::{
     FaceId, FaceTag, FileStamp, Finding, FoundFile, Media, MediaId, MediaKind, Person, PersonId,
@@ -84,6 +84,18 @@ const SCHEMA: &str = "
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     ) WITHOUT ROWID;
+    -- « Ce visage n'est pas cette personne », dit par l'utilisateur.
+    CREATE TABLE IF NOT EXISTS face_rejections(
+        face_id   INTEGER NOT NULL,
+        person_id INTEGER NOT NULL,
+        PRIMARY KEY(face_id, person_id)
+    ) WITHOUT ROWID;
+    -- Personnes à réexaminer après des corrections : une ligne par personne,
+    -- dont `stamp` avance à chaque nouvelle correction.
+    CREATE TABLE IF NOT EXISTS face_reviews(
+        person_id INTEGER PRIMARY KEY,
+        stamp     INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS faces_media ON faces(media_id);
     CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
 ";
@@ -130,6 +142,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("media", "latitude")? {
         tx.execute_batch("ALTER TABLE media ADD COLUMN latitude REAL; ALTER TABLE media ADD COLUMN longitude REAL")?;
     }
+    if !has("media", "turns")? {
+        tx.execute_batch("ALTER TABLE media ADD COLUMN turns INTEGER NOT NULL DEFAULT 0")?;
+    }
     if !has("media", "favourite")? {
         tx.execute_batch("ALTER TABLE media ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0")?;
     }
@@ -137,7 +152,40 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("media", "sharpness")? {
         tx.execute_batch("ALTER TABLE media ADD COLUMN sharpness REAL; ALTER TABLE media ADD COLUMN brightness REAL")?;
     }
+    // Visage rangé chez sa personne par l'utilisateur lui-même.
+    if !has("faces", "confirmed")? {
+        tx.execute_batch("ALTER TABLE faces ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(tx.commit()?)
+}
+
+const REQUEST_REVIEW: &str = "INSERT INTO face_reviews(person_id, stamp) VALUES (?1, 1)
+     ON CONFLICT(person_id) DO UPDATE SET stamp = stamp + 1";
+
+/// Retient que `face` n'est pas `person` : c'est un exemple pour la personne
+/// où il ira, et `person` sera réexaminée.
+fn reject(conn: &Connection, face: FaceId, person: PersonId) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR IGNORE INTO face_rejections(face_id, person_id) VALUES (?1, ?2)", [face, person])?;
+    conn.execute("UPDATE faces SET confirmed = 1 WHERE id = ?1", [face])?;
+    conn.execute(REQUEST_REVIEW, [person])?;
+    Ok(())
+}
+
+/// Oublie les refus et les réexamens des visages et des personnes supprimés,
+/// avant que SQLite ne redonne leurs identifiants à d'autres.
+fn forget_orphans(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM face_rejections
+         WHERE face_id NOT IN (SELECT id FROM faces) OR person_id NOT IN (SELECT id FROM persons);
+         DELETE FROM face_reviews WHERE person_id NOT IN (SELECT id FROM persons);",
+    )
+}
+
+/// Visages de `person` : identifiant, média, empreinte, confirmation.
+fn placed_faces(conn: &Connection, person: PersonId) -> rusqlite::Result<Vec<Placed>> {
+    conn.prepare("SELECT id, media_id, embedding, confirmed FROM faces WHERE person_id = ?1")?
+        .query_map([person], |r| Ok(Placed { id: r.get(0)?, face: known_face(r)?, confirmed: r.get(3)? }))?
+        .collect()
 }
 
 fn embedding_to_sql(embedding: &[f32]) -> Vec<u8> {
@@ -170,24 +218,39 @@ fn measure_sharpness(conn: &Connection) -> Result<()> {
 }
 
 /// (`manual = false`) ou ceux entourés à la main.
-fn known_faces(
-    conn: &Connection,
-    media: MediaId,
-    manual: bool,
-) -> rusqlite::Result<Vec<([f32; 4], Option<PersonId>)>> {
+fn known_faces(conn: &Connection, media: MediaId, manual: bool) -> rusqlite::Result<Vec<Known>> {
     let mut stmt = conn.prepare(
-        "SELECT x, y, w, h, person_id FROM faces WHERE media_id = ?1 AND manual = ?2",
+        "SELECT x, y, w, h, person_id, id, confirmed FROM faces WHERE media_id = ?1 AND manual = ?2",
     )?;
     let rows = stmt.query_map(params![media, manual], |r| {
-        Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?))
+        Ok(Known {
+            bounds: [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?],
+            person: r.get(4)?,
+            id: r.get(5)?,
+            confirmed: r.get(6)?,
+        })
     })?;
     rows.collect()
+}
+
+/// Ce qu'un visage déjà enregistré transmet à celui qui le remplace.
+struct Known {
+    id: FaceId,
+    bounds: [f32; 4],
+    person: Option<PersonId>,
+    confirmed: bool,
 }
 
 /// Rattache les visages de `absorbed` à `kept` et supprime `absorbed`, en
 /// notant de quoi annuler si `undoable`.
 fn absorb(conn: &Connection, absorbed: PersonId, kept: PersonId, undoable: bool) -> rusqlite::Result<()> {
     if undoable {
+        // Un visage seul que l'utilisateur rattache lui-même : il l'a vu, c'est un exemple sûr.
+        conn.execute(
+            "UPDATE faces SET confirmed = 1
+             WHERE person_id = ?1 AND (SELECT count(*) FROM faces WHERE person_id = ?1) = 1",
+            [absorbed],
+        )?;
         conn.execute(
             "INSERT INTO merge_log(name, trashed, faces)
              SELECT p.name, p.trashed, coalesce(group_concat(f.id), '')
@@ -198,6 +261,26 @@ fn absorb(conn: &Connection, absorbed: PersonId, kept: PersonId, undoable: bool)
     }
     conn.execute("UPDATE faces SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
     conn.execute("DELETE FROM persons WHERE id = ?1", [absorbed])?;
+    // Les refus suivent la personne ; ceux que la fusion contredit tombent.
+    conn.execute("UPDATE OR IGNORE face_rejections SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
+    conn.execute("DELETE FROM face_rejections WHERE person_id = ?1", [absorbed])?;
+    conn.execute(
+        "DELETE FROM face_rejections
+         WHERE person_id = ?1 AND face_id IN (SELECT id FROM faces WHERE person_id = ?1)",
+        [kept],
+    )?;
+    conn.execute("UPDATE OR IGNORE face_reviews SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
+    conn.execute("DELETE FROM face_reviews WHERE person_id = ?1", [absorbed])?;
+    if undoable {
+        // `kept` a gagné des exemples : ceux qui lui ont cédé des visages sont réexaminés.
+        conn.execute(
+            "INSERT INTO face_reviews(person_id, stamp)
+             SELECT DISTINCT r.person_id, 1 FROM face_rejections r JOIN faces f ON f.id = r.face_id
+             WHERE f.person_id = ?1 AND r.person_id != ?1
+             ON CONFLICT(person_id) DO UPDATE SET stamp = stamp + 1",
+            [kept],
+        )?;
+    }
     Ok(())
 }
 
@@ -215,6 +298,36 @@ fn kind_to_sql(kind: MediaKind) -> i64 {
 
 fn kind_from_sql(kind: i64) -> MediaKind {
     if kind == 1 { MediaKind::Video } else { MediaKind::Image }
+}
+
+impl SqliteCatalog {
+    /// Personnes à montrer. Parmi les inconnus, on cache le bruit : les groupes
+    /// de moins de `min_faces` visages et ceux dont la plupart des visages
+    /// sont très flous. Le portrait montré est le plus net (`f.id` vient de
+    /// la ligne du `max`). `limit` négatif : sans limite.
+    fn listed_people(&self, trashed: bool, min_faces: i64, limit: i64) -> Result<Vec<Person>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, count(*), f.id, max(f.sharpness)
+             FROM persons p
+             JOIN faces f ON f.person_id = p.id
+             JOIN media m ON m.id = f.media_id AND m.missing = 0
+             WHERE p.trashed = ?1
+             GROUP BY p.id
+             HAVING p.name IS NOT NULL OR p.trashed
+                 OR (count(*) >= ?3 AND 2 * sum(f.sharpness < ?2 AND f.manual = 0) <= count(*))
+             ORDER BY p.name IS NULL, count(*) DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![trashed, BLURRY, min_faces, limit], |r| {
+            Ok(Person {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                face_count: r.get::<_, i64>(2)? as usize,
+                cover: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 impl Catalog for SqliteCatalog {
@@ -235,12 +348,26 @@ impl Catalog for SqliteCatalog {
         tx.execute("DELETE FROM roots WHERE path = ?1", [&path])?;
         // Les personnes qui n'ont plus aucun visage disparaissent avec le dossier.
         tx.execute("DELETE FROM persons WHERE id NOT IN (SELECT person_id FROM faces WHERE person_id IS NOT NULL)", [])?;
+        forget_orphans(&tx)?;
         Ok(tx.commit()?)
     }
 
     fn forget_analysis(&mut self, analyzer: &str) -> Result<()> {
         self.conn.execute("DELETE FROM analysis WHERE analyzer = ?1", [analyzer])?;
         Ok(())
+    }
+
+    fn reset_faces(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM face_rejections;
+             DELETE FROM face_reviews;
+             DELETE FROM merge_log;
+             DELETE FROM faces;
+             DELETE FROM persons;
+             DELETE FROM analysis WHERE analyzer = 'faces';",
+        )?;
+        Ok(tx.commit()?)
     }
 
     fn forget_media(&mut self, ids: &[MediaId]) -> Result<()> {
@@ -305,7 +432,7 @@ impl Catalog for SqliteCatalog {
 
     fn pending(&self, analyzer: &str, version: u32) -> Result<Vec<Media>> {
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, r.path, m.rel_path, m.kind
+            "SELECT m.id, r.path, m.rel_path, m.kind, m.turns
              FROM media m JOIN roots r ON r.id = m.root_id
              WHERE m.missing = 0 AND NOT EXISTS (
                  SELECT 1 FROM analysis a
@@ -316,6 +443,7 @@ impl Catalog for SqliteCatalog {
                 id: r.get(0)?,
                 path: PathBuf::from(r.get::<_, String>(1)?).join(r.get::<_, String>(2)?),
                 kind: kind_from_sql(r.get(3)?),
+                turns: r.get(4)?,
                 thumbnail: None,
             })
         })?;
@@ -364,23 +492,29 @@ impl Catalog for SqliteCatalog {
                     Finding::Failed => 0,
                     Finding::Faces(faces) => {
                         // Une ré-analyse ne doit pas faire perdre les noms : un
-                        // visage retrouvé au même endroit garde sa personne.
+                        // visage retrouvé au même endroit garde sa personne et
+                        // ce que l'utilisateur en a dit.
                         // Les visages entourés à la main restent tels quels.
                         let known = known_faces(&tx, id, false)?;
                         let manual = known_faces(&tx, id, true)?;
+                        // Les refus sont relus avant d'effacer : SQLite redonne
+                        // aux nouveaux visages les identifiants des anciens.
+                        let replaced = "SELECT id FROM faces WHERE media_id = ?1 AND manual = 0";
+                        let refused: Vec<(FaceId, PersonId)> = tx
+                            .prepare(&format!("SELECT face_id, person_id FROM face_rejections WHERE face_id IN ({replaced})"))?
+                            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        tx.execute(&format!("DELETE FROM face_rejections WHERE face_id IN ({replaced})"), [id])?;
                         tx.execute("DELETE FROM faces WHERE media_id = ?1 AND manual = 0", [id])?;
                         for face in &faces {
-                            if manual.iter().any(|(bounds, _)| overlap(bounds, &face.bounds) > 0.3) {
+                            if manual.iter().any(|known| overlap(&known.bounds, &face.bounds) > 0.3) {
                                 continue;
                             }
                             let [x, y, w, h] = face.bounds;
-                            let person = known
-                                .iter()
-                                .find(|(bounds, _)| overlap(bounds, &face.bounds) > 0.5)
-                                .and_then(|(_, person)| *person);
+                            let before = known.iter().find(|known| overlap(&known.bounds, &face.bounds) > 0.5);
                             tx.execute(
-                                "INSERT INTO faces(media_id, x, y, w, h, embedding, crop, person_id, sharpness)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                "INSERT INTO faces(media_id, x, y, w, h, embedding, crop, person_id, sharpness, confirmed)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                                 params![
                                     id,
                                     x,
@@ -389,10 +523,18 @@ impl Catalog for SqliteCatalog {
                                     h,
                                     embedding_to_sql(&face.embedding),
                                     face.crop,
-                                    person,
+                                    before.and_then(|known| known.person),
                                     crop_sharpness(&face.crop),
+                                    before.is_some_and(|known| known.confirmed),
                                 ],
                             )?;
+                            let new = tx.last_insert_rowid();
+                            for (_, person) in refused.iter().filter(|(face, _)| before.is_some_and(|known| known.id == *face)) {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO face_rejections(face_id, person_id) VALUES (?1, ?2)",
+                                    [new, *person],
+                                )?;
+                            }
                         }
                         faces.len()
                     }
@@ -439,6 +581,7 @@ impl Catalog for SqliteCatalog {
         for retired in known.iter().filter(|name| !analyzers.contains(&name.as_str())) {
             tx.execute("DELETE FROM analysis WHERE analyzer = ?1", [retired])?;
         }
+        forget_orphans(&tx)?;
         Ok(tx.commit()?)
     }
 
@@ -467,30 +610,11 @@ impl Catalog for SqliteCatalog {
     }
 
     fn people(&self, trashed: bool) -> Result<Vec<Person>> {
-        // Parmi les inconnus, on cache le bruit : les groupes d'un seul visage et
-        // ceux dont la plupart des visages sont très flous. Le portrait montré
-        // est le plus net (`f.id` vient de la ligne du `max`).
-        let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.name, count(*), f.id, max(f.sharpness)
-             FROM persons p
-             JOIN faces f ON f.person_id = p.id
-             JOIN media m ON m.id = f.media_id AND m.missing = 0
-             WHERE p.trashed = ?1
-             GROUP BY p.id
-             HAVING p.name IS NOT NULL OR p.trashed
-                 OR (count(*) >= 2 AND 2 * sum(f.sharpness < ?2 AND f.manual = 0) <= count(*))
-             ORDER BY p.name IS NULL, count(*) DESC
-             LIMIT 300",
-        )?;
-        let rows = stmt.query_map(params![trashed, BLURRY], |r| {
-            Ok(Person {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                face_count: r.get::<_, i64>(2)? as usize,
-                cover: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.listed_people(trashed, 2, 300)
+    }
+
+    fn mergeable_people(&self) -> Result<Vec<Person>> {
+        self.listed_people(false, 1, -1)
     }
 
     fn name_person(&mut self, id: PersonId, name: &str) -> Result<PersonId> {
@@ -609,15 +733,20 @@ impl Catalog for SqliteCatalog {
                 self.name_person(person, name)?;
             }
             // Visage mal rangé (ou sans groupe) : lui seul change de personne.
-            _ => {
-                self.conn.execute("INSERT OR IGNORE INTO persons(name) VALUES (?1)", [name])?;
-                self.conn.execute(
-                    "UPDATE faces SET person_id = (SELECT id FROM persons WHERE name = ?2)
-                     WHERE id = ?1",
-                    params![face, name],
-                )?;
+            other => {
+                let tx = self.conn.transaction()?;
+                tx.execute("INSERT OR IGNORE INTO persons(name) VALUES (?1)", [name])?;
+                let target: PersonId =
+                    tx.query_row("SELECT id FROM persons WHERE name = ?1", [name], |r| r.get(0))?;
+                tx.execute("UPDATE faces SET person_id = ?2 WHERE id = ?1", [face, target])?;
+                tx.execute("DELETE FROM face_rejections WHERE face_id = ?1 AND person_id = ?2", [face, target])?;
+                if let Some((left, _)) = other.filter(|(left, _)| *left != target) {
+                    reject(&tx, face, left)?;
+                }
+                tx.commit()?;
             }
         }
+        self.conn.execute("UPDATE faces SET confirmed = 1 WHERE id = ?1", [face])?;
         // Nommer quelqu'un, c'est le vouloir : il sort de la corbeille.
         self.conn.execute("UPDATE persons SET trashed = 0 WHERE name = ?1", [name])?;
         Ok(())
@@ -636,11 +765,87 @@ impl Catalog for SqliteCatalog {
     fn detach_face(&mut self, face: FaceId) -> Result<()> {
         // Un inconnu « à part » plutôt que « sans personne » : le regroupement
         // automatique ne le rattache à rien, et ne le refond dans personne.
+        use rusqlite::OptionalExtension;
         let tx = self.conn.transaction()?;
+        let left: Option<PersonId> = tx
+            .query_row("SELECT person_id FROM faces WHERE id = ?1", [face], |r| r.get(0))
+            .optional()?
+            .flatten();
         tx.execute("INSERT INTO persons(name, apart) VALUES (NULL, 1)", [])?;
         let stranger = tx.last_insert_rowid();
         tx.execute("UPDATE faces SET person_id = ?2 WHERE id = ?1", [face, stranger])?;
+        if let Some(left) = left {
+            reject(&tx, face, left)?;
+        }
         Ok(tx.commit()?)
+    }
+
+    fn reviews_waiting(&self) -> Result<Vec<PersonId>> {
+        let mut stmt = self.conn.prepare("SELECT person_id FROM face_reviews ORDER BY person_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn review_of(&self, person: PersonId) -> Result<Review> {
+        use rusqlite::OptionalExtension;
+        let name = |id: PersonId| -> rusqlite::Result<Option<String>> {
+            let name = self.conn.query_row("SELECT name FROM persons WHERE id = ?1", [id], |r| r.get(0));
+            Ok(name.optional()?.flatten())
+        };
+        let stamp = self
+            .conn
+            .query_row("SELECT stamp FROM face_reviews WHERE person_id = ?1", [person], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let rivals: Vec<PersonId> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT f.person_id FROM face_rejections r
+                 JOIN faces f ON f.id = r.face_id
+                 JOIN persons p ON p.id = f.person_id AND p.trashed = 0
+                 WHERE r.person_id = ?1 AND f.person_id != ?1
+                 ORDER BY f.person_id",
+            )?
+            .query_map([person], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let rivals = rivals
+            .into_iter()
+            .map(|rival| Ok(Rival { person: rival, name: name(rival)?, faces: placed_faces(&self.conn, rival)? }))
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Review { name: name(person)?, stamp, faces: placed_faces(&self.conn, person)?, rivals })
+    }
+
+    fn confirmed_faces(&self) -> Result<Vec<(PersonId, KnownFace)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT person_id, media_id, embedding FROM faces WHERE confirmed = 1 AND person_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, known_face(r)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn refused_faces(&self) -> Result<Vec<(PersonId, KnownFace)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.person_id, f.media_id, f.embedding
+             FROM face_rejections r JOIN faces f ON f.id = r.face_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, known_face(r)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn finish_review(&mut self, person: PersonId, stamp: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM face_reviews WHERE person_id = ?1 AND stamp = ?2", [person, stamp])?;
+        Ok(())
+    }
+
+    fn review_corrected(&mut self) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO face_reviews(person_id, stamp)
+             SELECT DISTINCT person_id, 1 FROM face_rejections
+             WHERE person_id IN (SELECT id FROM persons)
+             ON CONFLICT(person_id) DO UPDATE SET stamp = stamp + 1",
+            [],
+        )?;
+        Ok(())
     }
 
     fn detach_person(&mut self, media: MediaId, person: PersonId) -> Result<()> {
@@ -650,6 +855,25 @@ impl Catalog for SqliteCatalog {
             .query_map([media, person], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         faces.into_iter().try_for_each(|face| self.detach_face(face))
+    }
+
+    fn person_faces_on(&self, person: PersonId, media: &[MediaId]) -> Result<Vec<FaceId>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM faces WHERE person_id = ?1 AND media_id = ?2")?;
+        let mut faces = Vec::new();
+        for id in media {
+            for face in stmt.query_map([person, *id], |r| r.get(0))? {
+                faces.push(face?);
+            }
+        }
+        Ok(faces)
+    }
+
+    fn face_print(&self, face: FaceId) -> Result<Option<KnownFace>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row("SELECT id, media_id, embedding FROM faces WHERE id = ?1", [face], known_face)
+            .optional()?)
     }
 
     fn face_crop(&self, face: FaceId) -> Result<Option<Vec<u8>>> {
@@ -669,6 +893,25 @@ impl Catalog for SqliteCatalog {
         )?;
         let rows = stmt.query_map([person], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn media_turns(&self, id: MediaId) -> Result<u8> {
+        Ok(self.conn.query_row("SELECT turns FROM media WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    fn turn_media(&mut self, ids: &[MediaId], quarter_turns: u8, in_file: bool) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            if !in_file {
+                tx.execute("UPDATE media SET turns = (turns + ?2) % 4 WHERE id = ?1", params![id, quarter_turns % 4])?;
+            }
+            for _ in 0..quarter_turns % 4 {
+                // Un quart de tour horaire : le haut de l'image passe à droite.
+                tx.execute("UPDATE faces SET x = 1 - (y + h), y = x, w = h, h = w WHERE media_id = ?1", [id])?;
+            }
+            tx.execute("DELETE FROM analysis WHERE media_id = ?1", [id])?;
+        }
+        Ok(tx.commit()?)
     }
 
     fn media_path(&self, id: MediaId) -> Result<PathBuf> {
@@ -950,6 +1193,134 @@ mod tests {
         assert!(catalog.media_ids(Some(paulette)).unwrap().is_empty());
         assert_eq!(catalog.media_ids(Some(other)).unwrap(), vec![1]);
         assert_eq!(catalog.faces_in(1).unwrap().len(), 2);
+    }
+
+    /// Catalogue où Paulette a `count` visages, chacun sur sa photo ; rend leurs identifiants.
+    fn crowd(count: i64) -> (SqliteCatalog, PersonId, Vec<FaceId>) {
+        let (mut catalog, paulette, _) = catalog();
+        catalog.name_person(paulette, "Paulette").unwrap();
+        let faces = (0..count)
+            .map(|n| {
+                catalog
+                    .conn
+                    .execute(
+                        "INSERT INTO media(id, root_id, rel_path, kind, size, mtime, taken_at)
+                         VALUES (?1, 1, ?1 || '.jpg', 0, 1, 1, '2024-01-01 00:00:00')",
+                        [10 + n],
+                    )
+                    .unwrap();
+                let face = Face { bounds: [0.0, 0.0, 0.1, 0.1], embedding: vec![1.0], crop: vec![] };
+                let face = catalog.add_face(10 + n, &face).unwrap();
+                catalog.assign_faces(&[(face, paulette)]).unwrap();
+                face
+            })
+            .collect();
+        (catalog, paulette, faces)
+    }
+
+    #[test]
+    fn a_reset_forgets_every_face_and_asks_for_them_again() {
+        let (mut catalog, _, faces) = crowd(2);
+        catalog.record("faces", 1, vec![(10, vec![])]).unwrap();
+        catalog.detach_face(faces[0]).unwrap();
+        let waits = |catalog: &SqliteCatalog| catalog.pending("faces", 1).unwrap().iter().any(|media| media.id == 10);
+        assert!(!waits(&catalog));
+
+        catalog.reset_faces().unwrap();
+        assert!(catalog.people(false).unwrap().is_empty() && catalog.people(true).unwrap().is_empty());
+        assert!(catalog.assigned_faces(true).unwrap().is_empty());
+        assert!(catalog.reviews_waiting().unwrap().is_empty());
+        assert!(catalog.refused_faces().unwrap().is_empty());
+        assert!(waits(&catalog));
+    }
+
+    #[test]
+    fn a_turned_photo_keeps_its_faces_in_place_and_is_analysed_again() {
+        let (mut catalog, ..) = catalog();
+        catalog.record("faces", 1, vec![(1, vec![])]).unwrap();
+        let top_left = catalog.face_at(1, [0.0, 0.0, 0.1, 0.1]).unwrap().unwrap();
+
+        catalog.turn_media(&[1], 1, false).unwrap();
+        assert_eq!(catalog.media_turns(1).unwrap(), 1);
+        // Le coin haut gauche est passé en haut à droite.
+        assert_eq!(catalog.face_at(1, [0.9, 0.0, 0.1, 0.1]).unwrap(), Some(top_left));
+        assert_eq!(catalog.pending("faces", 1).unwrap().len(), 1);
+
+        catalog.turn_media(&[1], 3, false).unwrap();
+        assert_eq!(catalog.media_turns(1).unwrap(), 0);
+        assert_eq!(catalog.face_at(1, [0.0, 0.0, 0.1, 0.1]).unwrap(), Some(top_left));
+
+        // Rotation écrite dans le fichier : l'index ne la compte pas une seconde fois.
+        catalog.turn_media(&[1], 1, true).unwrap();
+        assert_eq!(catalog.media_turns(1).unwrap(), 0);
+        assert_eq!(catalog.face_at(1, [0.9, 0.0, 0.1, 0.1]).unwrap(), Some(top_left));
+    }
+
+    #[test]
+    fn the_faces_of_a_person_are_found_photo_by_photo() {
+        let (catalog, paulette, faces) = crowd(3);
+        assert_eq!(catalog.person_faces_on(paulette, &[11, 12]).unwrap(), faces[1..]);
+        assert!(catalog.person_faces_on(paulette + 1, &[11]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ten_corrections_ask_for_one_review() {
+        let (mut catalog, paulette, faces) = crowd(10);
+        for face in &faces[..9] {
+            catalog.name_face(*face, "Zoé").unwrap();
+        }
+        catalog.detach_face(faces[9]).unwrap();
+        assert_eq!(catalog.reviews_waiting().unwrap(), [paulette]);
+
+        let review = catalog.review_of(paulette).unwrap();
+        assert_eq!(review.name.as_deref(), Some("Paulette"));
+        assert_eq!(review.faces.len(), 1);
+        let rivals: Vec<_> = review.rivals.iter().map(|rival| (rival.name.as_deref(), rival.faces.len())).collect();
+        assert_eq!(rivals, [(Some("Zoé"), 9), (None, 1)]);
+        assert!(review.rivals.iter().flat_map(|rival| &rival.faces).all(|placed| placed.confirmed));
+    }
+
+    #[test]
+    fn a_correction_during_a_review_keeps_it_waiting() {
+        let (mut catalog, paulette, faces) = crowd(2);
+        catalog.detach_face(faces[0]).unwrap();
+        let stamp = catalog.review_of(paulette).unwrap().stamp;
+        catalog.detach_face(faces[1]).unwrap();
+        catalog.finish_review(paulette, stamp).unwrap();
+        assert_eq!(catalog.reviews_waiting().unwrap(), [paulette]);
+
+        let stamp = catalog.review_of(paulette).unwrap().stamp;
+        catalog.finish_review(paulette, stamp).unwrap();
+        assert!(catalog.reviews_waiting().unwrap().is_empty());
+        // De nouvelles photos sont arrivées : les personnes corrigées repassent.
+        catalog.review_corrected().unwrap();
+        assert_eq!(catalog.reviews_waiting().unwrap(), [paulette]);
+    }
+
+    #[test]
+    fn a_face_given_back_is_no_longer_refused() {
+        let (mut catalog, paulette, faces) = crowd(1);
+        catalog.name_face(faces[0], "Zoé").unwrap();
+        catalog.name_face(faces[0], "Paulette").unwrap();
+        // Zoé, vidée, attend son réexamen ; Paulette n'a plus de rivale.
+        assert!(catalog.review_of(paulette).unwrap().rivals.is_empty());
+        let refused: i64 = catalog.conn.query_row("SELECT count(*) FROM face_rejections", [], |r| r.get(0)).unwrap();
+        assert_eq!(refused, 1);
+    }
+
+    #[test]
+    fn a_reanalysed_face_keeps_what_the_user_said() {
+        let (mut catalog, paulette, _) = crowd(0);
+        let face = |x: f32| Face { bounds: [x, 0.0, 0.1, 0.1], embedding: vec![1.0], crop: vec![] };
+        catalog.record("faces", 1, vec![(1, vec![Finding::Faces(vec![face(0.2)])])]).unwrap();
+        let found = catalog.face_at(1, [0.2, 0.0, 0.1, 0.1]).unwrap().unwrap();
+        catalog.assign_faces(&[(found, paulette)]).unwrap();
+        catalog.name_face(found, "Zoé").unwrap();
+
+        catalog.record("faces", 2, vec![(1, vec![Finding::Faces(vec![face(0.2)])])]).unwrap();
+        let review = catalog.review_of(paulette).unwrap();
+        assert_eq!(review.rivals.len(), 1);
+        assert!(review.rivals[0].faces[0].confirmed);
     }
 
     #[test]

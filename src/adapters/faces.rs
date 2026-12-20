@@ -1,6 +1,6 @@
 //! Détection (YuNet) et empreinte (SFace) des visages, via ONNX Runtime, en local.
 
-use super::imaging::{decode, fit_within, working};
+use super::imaging::{decode_turned, fit_within, working_of};
 use super::onnx::{Threads, open_session};
 use crate::domain::faces::overlap;
 use crate::domain::ports::{Analyzer, FaceReader};
@@ -199,9 +199,9 @@ impl FaceAnalyzer {
 }
 
 impl FaceReader for FaceAnalyzer {
-    fn face_in(&self, path: &Path, bounds: [f32; 4]) -> Result<Face> {
+    fn face_in(&self, path: &Path, turns: u8, bounds: [f32; 4]) -> Result<Face> {
         // Pleine définition : le visage désigné est souvent petit.
-        let image = decode(path).context("image illisible")?.into_rgb8();
+        let image = decode_turned(path, turns).context("image illisible")?.into_rgb8();
         let (width, height) = (image.width() as f32, image.height() as f32);
         let drawn = [bounds[0] * width, bounds[1] * height, bounds[2] * width, bounds[3] * height];
         let [x, y, w, h] = drawn;
@@ -258,7 +258,7 @@ impl Analyzer for FaceAnalyzer {
         if media.kind != MediaKind::Image {
             return Vec::new();
         }
-        let Some(working) = working(&media.path) else { return Vec::new() };
+        let Some(working) = working_of(media) else { return Vec::new() };
         match self.faces(&working.image) {
             Ok(faces) => vec![Finding::Faces(faces)],
             Err(err) => {
@@ -363,7 +363,7 @@ mod smoke {
         let analyzer = FaceAnalyzer::new(Path::new(&var("PHOTODEX_MODELS")));
         let out = std::path::PathBuf::from(var("PHOTODEX_OUT"));
         for (n, sample) in var("PHOTODEX_SAMPLES").split(':').enumerate() {
-            let image = working(Path::new(sample)).expect("image illisible");
+            let image = crate::adapters::imaging::working(Path::new(sample)).expect("image illisible");
             let started = std::time::Instant::now();
             let faces = analyzer.faces(&image.image).unwrap();
             println!("{sample} : {} visage(s) en {:?}", faces.len(), started.elapsed());
@@ -383,7 +383,7 @@ mod smoke {
         let analyzer = FaceAnalyzer::new(Path::new(&var("PHOTODEX_MODELS")));
         let bounds: Vec<f32> = var("PHOTODEX_BOX").split(',').map(|v| v.parse().unwrap()).collect();
         let face = analyzer
-            .face_in(Path::new(&var("PHOTODEX_SAMPLES")), bounds.clone().try_into().unwrap())
+            .face_in(Path::new(&var("PHOTODEX_SAMPLES")), 0, bounds.clone().try_into().unwrap())
             .unwrap();
         println!("tracé {bounds:?} -> retenu {:?}", face.bounds);
         std::fs::write(Path::new(&var("PHOTODEX_OUT")).join("drawn.jpg"), &face.crop).unwrap();

@@ -2,7 +2,7 @@
 //! par PP-OCRv5 (ONNX, local) : un modèle repère les lignes de texte, un
 //! second les lit.
 
-use super::imaging::working;
+use super::imaging::working_of;
 use super::onnx::{Threads, open_session};
 use crate::domain::ports::Analyzer;
 use crate::domain::{Finding, Media, MediaKind};
@@ -213,7 +213,7 @@ impl Analyzer for TextReader {
         if media.kind != MediaKind::Image {
             return Vec::new();
         }
-        let Some(working) = working(&media.path) else { return Vec::new() };
+        let Some(working) = working_of(media) else { return Vec::new() };
         match self.read(&working.image) {
             Ok(text) => vec![Finding::Text(text)],
             Err(err) => {
@@ -240,7 +240,7 @@ mod smoke {
     fn reads_text() {
         let reader = TextReader::new(Path::new(&std::env::var("PHOTODEX_MODELS").unwrap()));
         for sample in std::env::var("PHOTODEX_SAMPLES").unwrap().split_whitespace() {
-            let image = working(Path::new(sample)).unwrap();
+            let image = crate::adapters::imaging::working(Path::new(sample)).unwrap();
             let started = std::time::Instant::now();
             let text = reader.read(&image.image).unwrap();
             println!("== {sample} ({:?})\n{text}", started.elapsed());

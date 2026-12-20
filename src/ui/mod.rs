@@ -31,7 +31,7 @@ use gpui::{
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use icons::icon_button;
 use text_input::{KeyOutcome, TextInput};
 use thumbs::{Source, ThumbCache};
@@ -112,10 +112,14 @@ struct People {
     selected: Option<PersonId>,
     name: TextInput,
     /// Groupes qui ressemblent à la personne sélectionnée, à fusionner d'un clic.
-    lookalikes: Vec<PersonId>,
+    lookalikes: Vec<Person>,
     focus: FocusHandle,
     cursor: usize,
     scroll: ScrollHandle,
+    /// Première et dernière correction de visage qui attendent un réexamen.
+    corrected: Option<(Instant, Instant)>,
+    /// Vrai pendant qu'un réexamen tourne.
+    reviewing: bool,
 }
 
 struct Search {
@@ -160,6 +164,9 @@ struct Timeline {
     /// Nom de l'événement en cours de renommage.
     name: TextInput,
     scroll: gpui::ScrollHandle,
+    months_scroll: gpui::ScrollHandle,
+    /// Mois en cours la dernière fois que la frise s'est placée dessus.
+    followed: std::cell::Cell<Option<usize>>,
 }
 
 impl Gallery {
@@ -209,6 +216,8 @@ impl Gallery {
                 focus: cx.focus_handle().tab_index(0).tab_stop(true),
                 cursor: 0,
                 scroll: ScrollHandle::new(),
+                corrected: None,
+                reviewing: false,
             },
             search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
             picks: Picks { picked: HashSet::new(), anchor: None, confirm_trash: None },
@@ -222,6 +231,8 @@ impl Gallery {
                 open: false,
                 name: TextInput::new(cx),
                 scroll: gpui::ScrollHandle::new(),
+                months_scroll: gpui::ScrollHandle::new(),
+                followed: Default::default(),
             },
             viewer: viewer::Viewer::new(cx),
             settings: None,
@@ -259,6 +270,7 @@ impl Gallery {
             self.thumbs.retry_missing();
             self.reload(cx);
         }
+        self.follow_reviews(cx);
     }
 
     /// Relit dans le catalogue ce que l'écran affiche.
@@ -338,6 +350,11 @@ impl Gallery {
             self.reload(cx);
             return;
         }
+        // Une recherche porte sur toute la bibliothèque : la personne choisie
+        // dans le bandeau cesse de filtrer.
+        self.people.selected = None;
+        self.people.name.text.clear();
+        self.people.lookalikes.clear();
         cx.notify();
         let (library, search_id) = (self.library.clone(), self.search.run);
         Self::background(cx, move || library.search(&query), move |this, found, cx| {
@@ -595,6 +612,7 @@ impl Render for Gallery {
         let row_count = self.ids.len().div_ceil(cols);
 
         self.keep_focus(window, cx);
+        let grid_scroll = self.grid.scroll.0.borrow().base_handle.clone();
         let root = div()
             .relative()
             .size_full()
@@ -645,9 +663,10 @@ impl Render for Gallery {
                             .track_scroll(&self.grid.scroll)
                             .size_full(),
                     )
+                    .child(scroll::bar(&grid_scroll, gpui::Axis::Vertical))
                     .children(self.render_empty(cx))
                     .children(self.render_searching()),
-            ).children(self.render_timeline(cx)))
+            ).children(self.render_timeline(cx).map(|months| scroll::barred(months, &self.timeline.months_scroll))))
             .children(self.render_enlarged(window))
             .children(self.render_viewer(window, cx))
             .children(self.render_settings(window, cx))

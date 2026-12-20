@@ -159,6 +159,30 @@ impl Gallery {
         self.settings_changed(started, cx);
     }
 
+    fn reset_faces(&mut self, cx: &mut Context<Self>) {
+        if !self.confirmed("reset-faces", cx) {
+            return;
+        }
+        if let Some(settings) = &mut self.settings {
+            settings.note = Some("Effacement des visages…".to_string());
+        }
+        cx.notify();
+        let library = self.library.clone();
+        Self::background(cx, move || library.reset_faces(), |this, reset, cx| {
+            this.people.selected = None;
+            this.people.name.text.clear();
+            this.people.lookalikes.clear();
+            this.people.corrected = None;
+            this.people.cursor = 0;
+            this.people.trash_view = false;
+            // Les numéros des visages effacés resservent : leurs portraits aussi sont à oublier.
+            this.people.portraits = Default::default();
+            let note = reset
+                .map(|()| "Visages effacés. Leur détection reprend sur toutes les photos, en arrière-plan.".to_string());
+            this.settings_changed(note, cx);
+        });
+    }
+
     fn delete_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if !self.confirmed(&format!("model:{id}"), cx) {
             return;
@@ -396,6 +420,14 @@ impl Gallery {
                 "Refait le calcul pour toute la bibliothèque, en arrière-plan. Les prénoms donnés aux visages sont conservés.",
             ))
             .child(div().flex().gap_2().children(recompute))
+            .child(section("VISAGES : TOUT RECOMMENCER"))
+            .child(hint(
+                "Efface tous les visages détectés, les personnes, leurs prénoms et vos corrections, puis relance la détection sur toutes les photos. Les photos, les vignettes et le reste de l'index restent en place.",
+            ))
+            .child(div().flex().child(
+                self.guarded("reset-faces".to_string(), "Recommencer les visages")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_faces(cx))),
+            ))
             .child(section("MODÈLES D'IA"))
             .child(hint(
                 "Seuls les modèles de cette liste peuvent être téléchargés, à la version indiquée : un fichier qui n'est pas exactement celui attendu est refusé. Ils servent ensuite hors ligne.",

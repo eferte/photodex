@@ -1,6 +1,9 @@
 //! Racine de composition : c'est ici, et seulement ici, que les adaptateurs
 //! sont choisis et branchés sur le cœur.
 
+// Sans cela, Windows ouvre un terminal à côté de la fenêtre.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod adapters;
 mod app;
 mod domain;
@@ -47,6 +50,45 @@ fn report(result: anyhow::Result<()>) {
     }
 }
 
+/// Outil de réglage : ce que les noms et les corrections de l'utilisateur
+/// disent des seuils du regroupement des visages.
+fn print_faces(library: &app::Library) -> anyhow::Result<()> {
+    use domain::faces::{SAME_GROUP, SAME_PERSON};
+    let faces = library.face_report()?;
+    println!("Seuils en service : rattachement {SAME_PERSON:.2}, fusion automatique {SAME_GROUP:.2}.");
+    println!();
+    println!("Personnes nommées aux visages moyens les plus proches (fusion automatique à partir de {SAME_GROUP:.2}) :");
+    for (first, second, score) in &faces.nearest {
+        println!("  {score:.2}  {first} / {second}");
+    }
+    println!();
+    println!(
+        "Corrections : visages retirés d'une personne : {}, dont comparables : {} ; visages confirmés comparables : {}.",
+        faces.refusals,
+        faces.refused.len(),
+        faces.confirmed.len()
+    );
+    if faces.refused.is_empty() || faces.confirmed.is_empty() {
+        println!("Pas assez de corrections pour juger le seuil de rattachement. Dans la visionneuse, pour une");
+        println!("même personne : retirez quelques faux visages, et confirmez au moins trois vrais (clic sur le");
+        println!("visage, puis Entrée sur son nom).");
+        return Ok(());
+    }
+    println!("  seuil   faux acceptés   vrais gardés");
+    for step in 8..=16 {
+        let threshold = step as f32 * 0.05;
+        let above = |scores: &[f32]| scores.iter().filter(|score| **score >= threshold).count();
+        println!(
+            "  {threshold:.2}    {:>5} / {:<5}   {:>5} / {}",
+            above(&faces.refused),
+            faces.refused.len(),
+            above(&faces.confirmed),
+            faces.confirmed.len()
+        );
+    }
+    Ok(())
+}
+
 fn print_search(library: &app::Library, query: &str) -> anyhow::Result<()> {
     let catalog = library.catalog()?;
     let found = library.search(query)?;
@@ -71,7 +113,18 @@ fn beside_exe(names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(|name| dir.join(name)).filter(|path| path.is_dir()).collect()
 }
 
+/// Lancé depuis un terminal, l'exe sans console écrit dans celle du terminal :
+/// les commandes comme `--index` y affichent leurs résultats.
+#[cfg(windows)]
+fn borrow_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: appel sans pointeur ; un échec (pas de terminal parent) est sans effet.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS).ok() };
+}
+
 fn main() {
+    #[cfg(windows)]
+    borrow_console();
     let data_dir = data_dir();
     // Les analyseurs tournent dans cet ordre ; en ajouter un = une ligne ici.
     let mut analyzers: Vec<Box<dyn Analyzer>> = vec![Box::new(Thumbnailer), Box::new(ExifDate), Box::new(adapters::quality::Quality), Box::new(adapters::exif::ExifPlace)];
@@ -172,6 +225,7 @@ fn main() {
             }
             return;
         }
+        Some("--faces") => return report(print_faces(&library)),
         Some("--search") => {
             return report(
                 library

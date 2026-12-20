@@ -1,7 +1,7 @@
 //! Ports : ce dont le cœur a besoin, implémenté par les adaptateurs.
 
 use super::cutout::{Click, Mask};
-use super::faces::KnownFace;
+use super::faces::{KnownFace, Review};
 use super::parallax::DepthMap;
 use super::{
     Face, FaceId, FaceTag, FileStamp, Finding, FoundFile, Media, MediaId, Person, PersonId,
@@ -20,6 +20,9 @@ pub trait Catalog {
     fn remove_root(&mut self, path: &Path) -> Result<()>;
     /// Oublie que l'analyseur est passé : ses résultats seront recalculés.
     fn forget_analysis(&mut self, analyzer: &str) -> Result<()>;
+    /// Efface tous les visages, les personnes, leurs noms et les corrections ;
+    /// l'analyseur de visages repassera sur chaque photo.
+    fn reset_faces(&mut self) -> Result<()>;
     /// Oublie tous les analyseurs passés sur ces médias : ils seront réanalysés.
     fn forget_media(&mut self, ids: &[MediaId]) -> Result<()>;
     /// Enregistre le dossier s'il est nouveau et renvoie son identifiant.
@@ -59,6 +62,9 @@ pub trait Catalog {
     /// Personnes à montrer, les nommées d'abord puis les plus fréquentes :
     /// celles de la corbeille si `trashed`, les autres sinon.
     fn people(&self, trashed: bool) -> Result<Vec<Person>>;
+    /// Personnes hors corbeille qu'on peut proposer à la fusion : celles du
+    /// bandeau, plus les inconnus d'un seul visage net.
+    fn mergeable_people(&self) -> Result<Vec<Person>>;
     /// Met une personne à la corbeille (elle n'est plus proposée, ses visages
     /// ne sont plus encadrés) ou l'en ressort.
     fn trash_person(&mut self, id: PersonId, trashed: bool) -> Result<()>;
@@ -76,25 +82,52 @@ pub trait Catalog {
     /// Visages présents sur un média.
     fn faces_in(&self, media: MediaId) -> Result<Vec<FaceTag>>;
     /// Dit qui est ce visage. S'il appartient à un groupe encore anonyme, tout
-    /// le groupe prend ce nom ; sinon seul ce visage change de personne.
+    /// le groupe prend ce nom ; sinon seul ce visage change de personne, et
+    /// celle qu'il quitte sera réexaminée.
     fn name_face(&mut self, face: FaceId, name: &str) -> Result<()>;
     fn face_crop(&self, face: FaceId) -> Result<Option<Vec<u8>>>;
+    /// Empreinte du visage `face` et média où il figure.
+    fn face_print(&self, face: FaceId) -> Result<Option<KnownFace>>;
     /// Visage déjà connu sur ce média à l'endroit de `bounds`, même si sa
     /// personne est à la corbeille.
     fn face_at(&self, media: MediaId, bounds: [f32; 4]) -> Result<Option<FaceId>>;
     /// Dit que ce visage n'est pas la personne à laquelle il est rattaché : il
-    /// redevient celui d'un inconnu.
+    /// redevient celui d'un inconnu, et cette personne sera réexaminée.
     fn detach_face(&mut self, face: FaceId) -> Result<()>;
+    /// Visages de `person` sur ces médias.
+    fn person_faces_on(&self, person: PersonId, media: &[MediaId]) -> Result<Vec<FaceId>>;
     /// Dit que `person` ne figure pas sur ce média : ses visages qui s'y
     /// trouvent redeviennent ceux d'inconnus.
     fn detach_person(&mut self, media: MediaId, person: PersonId) -> Result<()>;
     /// Enregistre un visage entouré à la main. Il survit aux ré-analyses.
     fn add_face(&mut self, media: MediaId, face: &Face) -> Result<FaceId>;
+    /// Personnes à réexaminer : l'utilisateur en a retiré des visages depuis
+    /// leur dernier réexamen.
+    fn reviews_waiting(&self) -> Result<Vec<PersonId>>;
+    /// De quoi réexaminer `person` : ses visages, et ceux des personnes où
+    /// sont partis les visages que l'utilisateur lui a retirés.
+    fn review_of(&self, person: PersonId) -> Result<Review>;
+    /// Visages que l'utilisateur a rangés lui-même, avec leur personne.
+    fn confirmed_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
+    /// Visages que l'utilisateur a retirés d'une personne, avec celle-ci.
+    fn refused_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
+    /// Clôt le réexamen de `person`, sauf si une correction est arrivée depuis
+    /// (`stamp` a changé) : elle sera alors réexaminée une fois de plus.
+    fn finish_review(&mut self, person: PersonId, stamp: i64) -> Result<()>;
+    /// Demande le réexamen de toutes les personnes déjà corrigées : elles ont
+    /// pu recevoir de nouveaux visages.
+    fn review_corrected(&mut self) -> Result<()>;
 
     /// Médias présents, du plus récent au plus ancien ; seulement ceux où
     /// apparaît `person` si elle est donnée.
     fn media_ids(&self, person: Option<PersonId>) -> Result<Vec<MediaId>>;
     fn media_path(&self, id: MediaId) -> Result<PathBuf>;
+    /// Quarts de tour horaires demandés par l'utilisateur pour ce média.
+    fn media_turns(&self, id: MediaId) -> Result<u8>;
+    /// Pivote ces médias de `quarter_turns` quarts de tour horaires de plus,
+    /// leurs cadres de visages avec eux ; ils seront réanalysés. `in_file` :
+    /// le fichier porte déjà la rotation ; sinon l'index la garde.
+    fn turn_media(&mut self, ids: &[MediaId], quarter_turns: u8, in_file: bool) -> Result<()>;
     /// Retire des médias de ce que l'application montre, leur fichier ayant disparu.
     fn hide_media(&mut self, ids: &[MediaId]) -> Result<()>;
     fn thumbnail(&self, id: MediaId) -> Result<Option<Vec<u8>>>;
@@ -178,8 +211,8 @@ pub trait Analyzer: Send + Sync {
 /// Lit un visage à un endroit désigné par l'utilisateur.
 pub trait FaceReader: Send + Sync {
     /// Visage situé dans le cadre `bounds` (`[x, y, largeur, hauteur]`, en
-    /// fractions de l'image) du fichier `path`.
-    fn face_in(&self, path: &Path, bounds: [f32; 4]) -> Result<Face>;
+    /// fractions de l'image) du fichier `path`, pivoté de `turns` quarts de tour.
+    fn face_in(&self, path: &Path, turns: u8, bounds: [f32; 4]) -> Result<Face>;
 }
 
 /// Transforme un texte en empreinte comparable à celles des images.
@@ -196,6 +229,10 @@ pub trait ImageEncoder: Send + Sync {
 pub trait ImageFiles: Send + Sync {
     /// Image redressée, réduite pour tenir dans un carré de `max_side` pixels.
     fn load(&self, path: &Path, max_side: u32) -> Result<Picture>;
+    /// Pivote l'image de `quarter_turns` quarts de tour horaires en changeant
+    /// l'orientation inscrite dans le fichier, sans toucher aux pixels.
+    /// `false` si ce format n'est pas réécrit (RAW, PNG…) : le fichier reste tel quel.
+    fn turn(&self, path: &Path, quarter_turns: u8) -> Result<bool>;
     /// Informations que le fichier porte sur la photo (appareil, réglages,
     /// date…), en paires nom et valeur.
     fn details(&self, path: &Path) -> Vec<(String, String)>;

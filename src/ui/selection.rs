@@ -344,7 +344,11 @@ impl Gallery {
 
     /// Signale à l'écran qu'une action a échoué ; le détail va aussi au journal.
     pub(super) fn report(&mut self, what: &str, err: &anyhow::Error) {
-        let text = format!("{what} a échoué. {}", super::words::said(err));
+        self.tell(format!("{what} a échoué. {}", super::words::said(err)));
+    }
+
+    /// Message à lire, dans la visionneuse aussi quand elle est ouverte.
+    pub(super) fn tell(&mut self, text: String) {
         if self.viewer.current().is_some() {
             self.viewer.message = Some(text.clone());
         }
