@@ -117,6 +117,6 @@ cargo test                   # tests
 ```
 
 Architecture hexagonale : `src/domain` (règles, sans dépendance), `src/app.rs`
-(cas d'usage), `src/adapters` (fichiers, base SQLite, modèles), `src/ui`
+et `src/app/` (cas d'usage), `src/adapters` (fichiers, base SQLite, modèles), `src/ui`
 (interface GPUI). Les études de modèles et les mesures sont dans
 `docs/etudes-modeles.md`.

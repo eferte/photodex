@@ -6,6 +6,7 @@ mod clipboard;
 mod cutout;
 mod editor;
 mod icons;
+mod keepsakes;
 mod keyboard;
 mod menu;
 mod parallax;
@@ -33,10 +34,12 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use icons::icon_button;
-use text_input::{KeyOutcome, TextInput};
+use text_input::{KeyOutcome, TextInput, typing};
 use thumbs::{Source, ThumbCache};
 
 /// Largeur visée d'une vignette quand le nombre de colonnes est automatique.
+/// Écart minimal entre deux relectures du catalogue pendant une indexation.
+const RELOAD_EVERY: Duration = Duration::from_secs(3);
 const AUTO_CELL: f32 = 180.0;
 const MAX_COLUMNS: usize = 24;
 /// Réglage où est gardé le nombre de colonnes choisi.
@@ -51,11 +54,15 @@ pub struct Gallery {
     ids: Vec<MediaId>,
     thumbs: ThumbCache,
     progress: Progress,
+    /// L'indexation a avancé depuis la dernière relecture du catalogue.
+    stale: bool,
+    reloaded: Instant,
     grid: Grid,
     people: People,
     search: Search,
     picks: Picks,
     albums: Albums,
+    keepsakes: keepsakes::Keepsakes,
     timeline: Timeline,
     viewer: viewer::Viewer,
     /// Panneau de réglages, quand il est ouvert.
@@ -195,6 +202,8 @@ impl Gallery {
             ids: Vec::new(),
             thumbs: ThumbCache::default(),
             progress: Progress::default(),
+            stale: false,
+            reloaded: Instant::now(),
             grid: Grid {
                 focus: cx.focus_handle().tab_index(0).tab_stop(true),
                 cursor: 0,
@@ -222,6 +231,7 @@ impl Gallery {
             search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
             picks: Picks { picked: HashSet::new(), anchor: None, confirm_trash: None },
             albums: Albums { list: Vec::new(), open: false, name: TextInput::new(cx), naming: false },
+            keepsakes: keepsakes::Keepsakes::new(cx),
             timeline: Timeline {
                 dates: Default::default(),
                 months: Vec::new(),
@@ -268,6 +278,11 @@ impl Gallery {
         if progress != self.progress {
             self.progress = progress;
             self.thumbs.retry_missing();
+            self.stale = true;
+            cx.notify();
+        }
+        // Pendant une indexation, l'avancement bouge sans cesse : l'écran est relu de loin en loin.
+        if self.stale && (self.progress.active == 0 || self.reloaded.elapsed() >= RELOAD_EVERY) {
             self.reload(cx);
         }
         self.follow_reviews(cx);
@@ -275,6 +290,8 @@ impl Gallery {
 
     /// Relit dans le catalogue ce que l'écran affiche.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.stale = false;
+        self.reloaded = Instant::now();
         self.reload_events();
         let listed = self.catalog.media_ids(self.people.selected).unwrap_or_default();
         if let Some(scoped) = self.scoped() {
@@ -282,6 +299,7 @@ impl Gallery {
         }
         self.favourites = self.catalog.favourites().unwrap_or_default().into_iter().collect();
         self.albums.list = self.catalog.albums().unwrap_or_default();
+        self.keepsakes.born = self.people.selected.and_then(|person| self.catalog.birth(person).ok().flatten());
         self.ids = match &self.search.results {
             // Les résultats gardent leur ordre de pertinence.
             Some(results) => {
@@ -379,9 +397,12 @@ impl Gallery {
             scope::Scope::Copies => "Recherche des copies : lecture des fichiers de même taille…".to_string(),
             scope::Scope::Similar(_) => "Recherche des photos qui ressemblent…".to_string(),
             scope::Scope::Failed => "Recherche des photos ratées…".to_string(),
+            scope::Scope::BestOf(..) => "Lecture des portraits : netteté, sourire, regard…".to_string(),
             _ => String::new(),
         };
-        self.search.searching.then(|| icons::busy_overlay(label, None))
+        // Seule la lecture des portraits dit où elle en est.
+        let progress = self.library.task_progress().filter(|_| matches!(self.scope, scope::Scope::BestOf(..)));
+        self.search.searching.then(|| icons::busy_overlay(label, progress))
     }
 
     fn cache(&mut self, source: Source) -> &mut ThumbCache {
@@ -573,7 +594,7 @@ impl Gallery {
             .child(icons::icon("search").text_color(rgb(0x909090)))
             .child(
                 self.search.input
-                    .render("search", "Rechercher : montagne, Paulette à la mer…", window)
+                    .render("search", "Rechercher : montagne, Paulette à la mer…", window, typing(cx, |this| Some(&mut this.search.input)))
                     .on_key_down(cx.listener(Self::on_search_key)),
             )
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().px_2().text_color(rgb(0x909090)).child(self.status()))
@@ -645,6 +666,7 @@ impl Render for Gallery {
             .children(self.render_people(window, cx))
             .children(self.render_name_bar(window, cx))
             .children(self.render_lookalikes(cx))
+            .children(self.render_keepsakes(window, cx))
             .children(self.render_filter_hint())
             .children(self.render_albums(window, cx))
             .children(self.render_scope_hint(cx))
@@ -665,7 +687,8 @@ impl Render for Gallery {
                     )
                     .child(scroll::bar(&grid_scroll, gpui::Axis::Vertical))
                     .children(self.render_empty(cx))
-                    .children(self.render_searching()),
+                    .children(self.render_searching())
+                    .children(self.render_making()),
             ).children(self.render_timeline(cx).map(|months| scroll::barred(months, &self.timeline.months_scroll))))
             .children(self.render_enlarged(window))
             .children(self.render_viewer(window, cx))

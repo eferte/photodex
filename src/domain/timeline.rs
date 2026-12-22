@@ -12,7 +12,7 @@ const EVENT_GAP: i64 = 6 * 3600;
 const EVENT_SIZE: usize = 5;
 
 /// Année et mois d'une date 'YYYY-MM-DD HH:MM:SS'.
-fn year_month(taken_at: &str) -> Option<(u16, u8)> {
+pub fn year_month(taken_at: &str) -> Option<(u16, u8)> {
     Some((taken_at.get(0..4)?.parse().ok()?, taken_at.get(5..7)?.parse().ok().filter(|m| (1..=12).contains(m))?))
 }
 

@@ -176,13 +176,8 @@ impl Gallery {
                 self.open_person_menu_at_cursor(window, cx);
                 return cx.stop_propagation();
             }
-            _ => {
-                if self.type_name(event, window, cx) {
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                return;
-            }
+            // Une lettre : elle arrive au champ du nom par la saisie du système.
+            _ => return,
         };
         self.people.cursor = target.min(last);
         self.people.scroll.scroll_to_item(self.people.cursor);

@@ -4,7 +4,7 @@
 use super::Gallery;
 use crate::domain::ports::{Location, Locations, ModelPack, ModelState};
 use super::avatar::INSTRUCTION_SETTING;
-use super::text_input::{KeyOutcome, TextInput};
+use super::text_input::{KeyOutcome, TextInput, typing};
 use crate::domain::avatar::{FIGURINE, WHO};
 use gpui::{Context, KeyDownEvent, PathPromptOptions, Stateful, Window, div, prelude::*, px, rgb};
 use std::path::PathBuf;
@@ -325,12 +325,12 @@ impl Gallery {
         let settings = self.settings.as_ref()?;
         let sources = settings
             .sources
-            .render("model-sources", "https://huggingface.co", window)
+            .render("model-sources", "https://huggingface.co", window, typing(cx, |this| Some(&mut this.settings.as_mut()?.sources)))
             .flex_1()
             .on_key_down(cx.listener(Self::on_sources_key));
         let instruction = settings
             .instruction
-            .render("avatar-instruction", "Consigne de l'avatar figurine", window)
+            .render("avatar-instruction", "Consigne de l'avatar figurine", window, typing(cx, |this| Some(&mut this.settings.as_mut()?.instruction)))
             .flex_1()
             .min_w_0()
             .on_key_down(cx.listener(Self::on_instruction_key));

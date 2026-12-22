@@ -3,8 +3,9 @@
 
 use super::Gallery;
 use super::icons::{ACTIVE, icon, icon_button};
-use super::text_input::KeyOutcome;
-use crate::domain::{AlbumId, MediaId};
+use super::text_input::{KeyOutcome, typing};
+use crate::domain::portraits::Mood;
+use crate::domain::{AlbumId, MediaId, PersonId};
 use gpui::{Context, KeyDownEvent, Stateful, Window, div, prelude::*, px, rgb};
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,6 +26,8 @@ pub enum Scope {
     Event(i64),
     /// Photos qui ressemblent à celle-ci.
     Similar(MediaId),
+    /// Les plus belles photos d'une personne, ou ses grimaces.
+    BestOf(PersonId, Mood),
 }
 
 /// Place d'une photo dans sa rafale.
@@ -49,7 +52,14 @@ impl Gallery {
         self.search.results = None;
         self.search.searching = scope != Scope::All;
         self.grid.cursor = 0;
-        if !matches!(scope, Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_)) {
+        let live = self.live_query(scope);
+        if live.is_some() {
+            // Comme une recherche, un album vivant porte sur toute la bibliothèque.
+            self.people.selected = None;
+            self.people.name.text.clear();
+            self.people.lookalikes.clear();
+        }
+        if live.is_none() && !matches!(scope, Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_) | Scope::BestOf(..)) {
             // Favoris et albums se lisent d'un trait dans le catalogue.
             self.search.searching = false;
             return self.reload(cx);
@@ -65,6 +75,8 @@ impl Gallery {
                         (groups, copies.into_iter().flatten().collect())
                     }
                     Scope::Similar(id) => (vec![library.similar(id)?], Vec::new()),
+                    Scope::BestOf(person, mood) => (vec![library.best_of(person, mood)?], Vec::new()),
+                    Scope::Album(_) => (vec![library.search(&live.unwrap_or_default())?], Vec::new()),
                     _ => (vec![library.failed_shots()?], Vec::new()),
                 })
         }, move |this, found, cx| {
@@ -86,10 +98,31 @@ impl Gallery {
         });
     }
 
+    /// La recherche que montre `scope`, s'il s'agit d'un album vivant.
+    pub(super) fn live_query(&self, scope: Scope) -> Option<String> {
+        let Scope::Album(album) = scope else { return None };
+        self.albums.list.iter().find(|known| known.id == album)?.query.clone()
+    }
+
+    /// Fait de la recherche en cours un album vivant, à son nom.
+    fn keep_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.input.text.trim().to_string();
+        let kept = self.catalog.create_album(&query).and_then(|album| self.catalog.set_album_query(album, &query).map(|()| album));
+        match kept {
+            Ok(album) => {
+                self.albums.list = self.catalog.albums().unwrap_or_default();
+                self.notice = Some(format!("Album vivant « {query} » créé : il montrera aussi les photos à venir."));
+                self.set_scope(Scope::Album(album), cx);
+            }
+            Err(err) => self.report("La création de l'album", &err),
+        }
+    }
+
     /// Photos du tri en cours, quand il se lit directement dans le catalogue.
     pub(super) fn scoped(&self) -> Option<Vec<MediaId>> {
         match self.scope {
             Scope::Favourites => self.catalog.favourites().ok(),
+            Scope::Album(_) if self.live_query(self.scope).is_some() => None,
             Scope::Album(album) => self.catalog.album_media(album).ok(),
             Scope::Event(key) => self.event(key).map(|event| event.ids.iter().rev().copied().collect()),
             _ => None,
@@ -119,7 +152,8 @@ impl Gallery {
 
     /// Clic sur un album : y range les photos cochées, sinon le montre.
     fn click_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
-        if self.picks.picked.is_empty() || self.scope == Scope::Album(album) {
+        let live = self.live_query(Scope::Album(album)).is_some();
+        if live || self.picks.picked.is_empty() || self.scope == Scope::Album(album) {
             return self.set_scope(Scope::Album(album), cx);
         }
         let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
@@ -185,13 +219,20 @@ impl Gallery {
         let picked = self.picks.picked.len();
         let albums = self.albums.list.clone().into_iter().enumerate().map(|(i, album)| {
             let id = album.id;
-            tag(("album", i), format!("{} ({})", album.name, album.count), self.scope == Scope::Album(id))
+            let label = match album.query {
+                Some(_) => format!("{} (vivant)", album.name),
+                None => format!("{} ({})", album.name, album.count),
+            };
+            tag(("album", i), label, self.scope == Scope::Album(id))
                 .on_click(cx.listener(move |this, _, _, cx| this.click_album(id, cx)))
         });
         let shown = match self.scope {
             Scope::Album(album) => Some(album),
             _ => None,
         };
+        let live = self.live_query(self.scope).is_some();
+        // Une recherche affichée peut devenir un album qui se remplit tout seul.
+        let searched = self.scope == Scope::All && self.search.results.is_some() && !self.search.input.text.trim().is_empty();
         let hint = match (self.albums.list.is_empty(), picked) {
             (true, 0) => "Aucun album : cochez des photos, puis créez-en un.",
             (_, 0) => "Cliquez sur un album pour le voir.",
@@ -211,7 +252,7 @@ impl Gallery {
                     true => self
                         .albums
                         .name
-                        .render("album-name", "Nom de l'album", window)
+                        .render("album-name", "Nom de l'album", window, typing(cx, |this| Some(&mut this.albums.name)))
                         .on_key_down(cx.listener(Self::on_album_key)),
                     false => tag(("album-new", 0), "Nouvel album…".into(), false).on_click(cx.listener(|this, _, window, cx| {
                         this.albums.naming = true;
@@ -219,7 +260,11 @@ impl Gallery {
                         cx.notify();
                     })),
                 })
-                .children(shown.filter(|_| picked > 0).map(|album| {
+                .children(searched.then(|| {
+                    tag(("album-live", 0), "Album vivant de cette recherche".into(), false)
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_search(cx)))
+                }))
+                .children(shown.filter(|_| picked > 0 && !live).map(|album| {
                     tag(("album-leave", 0), "Retirer de l'album".into(), false)
                         .on_click(cx.listener(move |this, _, _, cx| this.leave_album(album, cx)))
                 }))
@@ -278,8 +323,18 @@ impl Gallery {
         if self.search.searching {
             return None;
         }
+        let mut keep = None;
         let hint = match self.scope {
-            Scope::All | Scope::Album(_) | Scope::Event(_) => return None,
+            Scope::Album(_) => format!(
+                "Album vivant : les résultats de la recherche « {} », relancée à chaque ouverture.",
+                self.live_query(self.scope)?
+            ),
+            Scope::All | Scope::Event(_) => return None,
+            Scope::BestOf(_, mood) => {
+                let (hint, chip) = self.best_of_hint(mood, cx);
+                keep = chip;
+                hint
+            }
             Scope::Similar(_) => "Photos qui ressemblent à la première, les plus proches d'abord. Échap pour revenir à toutes les photos.".to_string(),
             Scope::Favourites if self.ids.is_empty() => "Aucun favori : la touche F ajoute la photo sous le curseur, ou les photos cochées.".to_string(),
             Scope::Favourites => return None,
@@ -323,7 +378,8 @@ impl Gallery {
                 .text_xs()
                 .text_color(rgb(0x909090))
                 .child(hint)
-                .children(spares),
+                .children(spares)
+                .children(keep),
         )
     }
 
@@ -371,7 +427,7 @@ impl Gallery {
 }
 
 /// Bouton à libellé variable (nom d'album), atteignable au clavier.
-fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui::Div> {
+pub(super) fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui::Div> {
     let tag = div()
         .id(id)
         .px_2()

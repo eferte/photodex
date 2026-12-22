@@ -89,6 +89,59 @@ fn print_faces(library: &app::Library) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Personne désignée par son prénom, ou par son numéro si elle n'en a pas.
+fn person_called(library: &app::Library, name: &str) -> anyhow::Result<domain::Person> {
+    let people = library.catalog()?.people(false)?;
+    let found = people.into_iter().find(|person| person.name.as_deref() == Some(name) || person.id.to_string() == name);
+    found.ok_or_else(|| anyhow::anyhow!("personne inconnue : {name}"))
+}
+
+fn make_keepsake(library: &app::Library, args: &[String]) -> anyhow::Result<()> {
+    let [kind, name, folder] = args else { anyhow::bail!("attendu : <years|calendar|mosaic|send> <prénom> <dossier>") };
+    let (person, folder) = (person_called(library, name)?.id, std::path::Path::new(folder));
+    let started = std::time::Instant::now();
+    match kind.as_str() {
+        "years" => println!("{}", library.export_years(person, folder)?.display()),
+        "calendar" => println!("{}", library.export_calendar(person, 2027, folder)?.display()),
+        "mosaic" => println!("{}", library.export_mosaic(person, folder)?.display()),
+        "send" => println!("{:?}", library.send_photos(person, &library.catalog()?.media_ids(Some(person))?, folder)?),
+        other => anyhow::bail!("souvenir inconnu : {other}"),
+    }
+    eprintln!("en {:.1?}", started.elapsed());
+    Ok(())
+}
+
+/// Outil de réglage : la sélection de portraits d'une personne, avec ce qui a fait chaque note.
+fn print_portraits(library: &app::Library, name: &str, grimaces: bool) -> anyhow::Result<()> {
+    use domain::portraits::Mood;
+    let catalog = library.catalog()?;
+    let person = person_called(library, name)?;
+    let mood = if grimaces { Mood::Grimaces } else { Mood::Smiles };
+    let started = std::time::Instant::now();
+    let chosen = library.best_of(person.id, mood)?;
+    let portraits = catalog.portraits(person.id)?;
+    let sharp = portraits.iter().filter(|portrait| portrait.is_sharp()).count();
+    eprintln!("{} portraits, {sharp} assez nets, {} retenus, en {:.1?}", portraits.len(), chosen.len(), started.elapsed());
+    println!("  note  netteté sourire grimace  yeux  regard  date        fichier");
+    for media in chosen {
+        let Some(portrait) = portraits.iter().find(|portrait| portrait.media == media) else { continue };
+        let seen = portrait.expression;
+        let part = |read: fn(&domain::portraits::Expression) -> f32| seen.as_ref().map_or(0.0, read);
+        println!(
+            "{:6.2} {:8.0} {:+7.3} {:+7.3} {:+6.3} {:+7.3}  {}  {}",
+            portrait.grade(mood).unwrap_or(0.0),
+            portrait.sharpness,
+            part(|seen| seen.smile),
+            part(|seen| seen.grimace),
+            part(|seen| seen.blink),
+            part(|seen| seen.gaze),
+            &portrait.taken_at[..10.min(portrait.taken_at.len())],
+            catalog.media_path(media)?.display()
+        );
+    }
+    Ok(())
+}
+
 fn print_search(library: &app::Library, query: &str) -> anyhow::Result<()> {
     let catalog = library.catalog()?;
     let found = library.search(query)?;
@@ -199,6 +252,14 @@ fn main() {
                 }
             }
             return;
+        }
+        Some("--portraits") => {
+            // Outil de réglage : `--portraits <prénom> [grimaces]`, la sélection et ses notes.
+            return report(print_portraits(&library, args.get(1).map_or("", String::as_str), args.get(2).is_some()));
+        }
+        Some("--keepsake") => {
+            // `--keepsake <years|calendar|mosaic|send> <prénom> <dossier>` : le souvenir, sans fenêtre.
+            return report(make_keepsake(&library, &args[1..]));
         }
         Some("--details") => {
             // Ce que le panneau d'informations montre pour ces photos (par identifiant).

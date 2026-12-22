@@ -3,6 +3,7 @@
 use super::cutout::{Click, Mask};
 use super::faces::{KnownFace, Review};
 use super::parallax::DepthMap;
+use super::portraits::{Expression, Portrait};
 use super::{
     Face, FaceId, FaceTag, FileStamp, Finding, FoundFile, Media, MediaId, Person, PersonId,
     Picture, RootId,
@@ -111,6 +112,22 @@ pub trait Catalog {
     fn confirmed_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
     /// Visages que l'utilisateur a retirés d'une personne, avec celle-ci.
     fn refused_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
+    /// Dit que `other` n'est pas `person` : chacun de ses visages devient un
+    /// exemple de ce que `person` n'est pas, et `person` sera réexaminée.
+    fn refuse_lookalike(&mut self, person: PersonId, other: PersonId) -> Result<()>;
+    /// Couples `(personne, autre)` où `autre` porte un visage refusé à
+    /// `personne` : ces deux-là ne sont pas la même personne.
+    fn refused_pairs(&self) -> Result<Vec<(PersonId, PersonId)>>;
+    /// Portraits de `person` sur les photos présentes, du plus ancien au plus récent.
+    fn portraits(&self, person: PersonId) -> Result<Vec<Portrait>>;
+    /// Retient l'expression lue sur ces visages.
+    fn record_expressions(&mut self, read: &[(FaceId, Expression)]) -> Result<()>;
+    /// Date de naissance de `person` ('YYYY-MM-DD'), si l'utilisateur l'a donnée.
+    fn birth(&self, person: PersonId) -> Result<Option<String>>;
+    fn set_birth(&mut self, person: PersonId, birth: Option<&str>) -> Result<()>;
+    /// Photos déjà envoyées de la part de `person`.
+    fn sent_media(&self, person: PersonId) -> Result<Vec<MediaId>>;
+    fn record_sent(&mut self, person: PersonId, ids: &[MediaId]) -> Result<()>;
     /// Clôt le réexamen de `person`, sauf si une correction est arrivée depuis
     /// (`stamp` a changé) : elle sera alors réexaminée une fois de plus.
     fn finish_review(&mut self, person: PersonId, stamp: i64) -> Result<()>;
@@ -151,6 +168,8 @@ pub trait Catalog {
     fn album_media(&self, album: crate::domain::AlbumId) -> Result<Vec<MediaId>>;
     /// Ajoute (`inside`) des médias à l'album, ou les en retire.
     fn set_in_album(&mut self, album: crate::domain::AlbumId, ids: &[MediaId], inside: bool) -> Result<()>;
+    /// Fait de l'album un album vivant, qui montre les résultats de la recherche `query`.
+    fn set_album_query(&mut self, album: crate::domain::AlbumId, query: &str) -> Result<()>;
     /// Les photos présentes, de la plus ancienne à la plus récente, avec leur qualité.
     fn shots(&self) -> Result<Vec<crate::domain::tidy::Shot>>;
     /// Médias présents : identifiant, chemin complet, taille en octets.
@@ -213,6 +232,9 @@ pub trait FaceReader: Send + Sync {
     /// Visage situé dans le cadre `bounds` (`[x, y, largeur, hauteur]`, en
     /// fractions de l'image) du fichier `path`, pivoté de `turns` quarts de tour.
     fn face_in(&self, path: &Path, turns: u8, bounds: [f32; 4]) -> Result<Face>;
+    /// Portrait carré de `side` points du visage situé dans `bounds`, redressé :
+    /// d'un portrait à l'autre, les yeux tombent au même endroit.
+    fn portrait_in(&self, path: &Path, turns: u8, bounds: [f32; 4], side: u32) -> Result<Picture>;
 }
 
 /// Transforme un texte en empreinte comparable à celles des images.
@@ -236,12 +258,20 @@ pub trait ImageFiles: Send + Sync {
     /// Informations que le fichier porte sur la photo (appareil, réglages,
     /// date…), en paires nom et valeur.
     fn details(&self, path: &Path) -> Vec<(String, String)>;
+    /// Image contenue dans `bytes` (vignette ou portrait gardés dans l'index).
+    fn decode(&self, bytes: &[u8]) -> Result<Picture>;
     /// Écrit `picture` en JPEG dans un nouveau fichier ; échoue si `path` existe.
     fn save_jpeg(&self, picture: &Picture, path: &Path) -> Result<()>;
     /// Écrit `picture` en PNG, transparence comprise, dans un nouveau fichier.
     fn save_png(&self, picture: &Picture, path: &Path) -> Result<()>;
     /// Écrit l'effet de parallaxe en une page HTML autonome, dans un nouveau fichier.
     fn save_parallax(&self, picture: &Picture, depth: &DepthMap, title: &str, path: &Path) -> Result<()>;
+    /// Écrit la page HTML autonome qui fond ces portraits l'un dans l'autre,
+    /// chacun avec sa légende, dans un nouveau fichier.
+    fn save_years(&self, title: &str, portraits: &[(Picture, String)], path: &Path) -> Result<()>;
+    /// Écrit en PDF le calendrier de l'année `year`, une page par mois avec
+    /// sa photo (`photos`, janvier en tête), dans un nouveau fichier.
+    fn save_calendar(&self, year: u16, photos: &[Option<Picture>], path: &Path) -> Result<()>;
 }
 
 /// Où en est un lot de modèles sur le disque.

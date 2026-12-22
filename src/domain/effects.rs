@@ -19,7 +19,7 @@ const COLOURS: usize = 16;
 const TILE: u32 = 384;
 const POSTER_SIDE: u32 = 768;
 
-type Rgb = [u8; 3];
+pub type Rgb = [u8; 3];
 /// Du plus sombre au plus clair, une palette par case du pop art.
 const POP: [[Rgb; 4]; 4] = [
     [[0x1b, 0x1b, 0x5e], [0xe6, 0x1e, 0x6e], [0xff, 0xd2, 0x1f], [0xff, 0xf6, 0xd8]],
@@ -66,7 +66,7 @@ impl Effect {
 
 /// `picture` ramenée à `side` × `side` : chaque point est la moyenne de la
 /// zone qu'il couvre (au plus proche si l'image est plus petite).
-fn shrunk(picture: &Picture, side: u32) -> Vec<Rgb> {
+pub fn shrunk(picture: &Picture, side: u32) -> Vec<Rgb> {
     let (w, h) = (picture.width.max(1) as usize, picture.height.max(1) as usize);
     let side = side as usize;
     let mut out = Vec::with_capacity(side * side);

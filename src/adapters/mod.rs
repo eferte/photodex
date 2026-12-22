@@ -2,6 +2,7 @@
 
 pub mod select;
 pub mod siglip;
+mod calendar_pdf;
 pub mod erase;
 pub mod exif;
 pub mod faces;
@@ -23,3 +24,4 @@ mod raw;
 pub mod sqlite;
 pub mod thumbnail;
 pub mod upscale;
+mod years_page;

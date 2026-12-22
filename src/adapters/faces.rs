@@ -4,7 +4,7 @@ use super::imaging::{decode_turned, fit_within, working_of};
 use super::onnx::{Threads, open_session};
 use crate::domain::faces::overlap;
 use crate::domain::ports::{Analyzer, FaceReader};
-use crate::domain::{Face, Finding, Media, MediaKind};
+use crate::domain::{Face, Finding, Media, MediaKind, Picture};
 use anyhow::{Context as _, Result, anyhow};
 use image::RgbImage;
 use std::cell::RefCell;
@@ -26,6 +26,9 @@ const MIN_FACE_WIDTH: f32 = 32.0;
 
 /// Côté du portrait aligné attendu par SFace.
 const CROP_SIZE: u32 = 112;
+/// Part du cadre que le visage occupe dans un portrait à montrer : la tête
+/// entière y tient, avec un peu d'épaules.
+const SHOWN_FILL: f32 = 0.5;
 /// Position des yeux, du nez et des coins de la bouche dans le portrait aligné.
 const REFERENCE: [[f32; 2]; 5] = [
     [38.2946, 51.6963],
@@ -186,7 +189,7 @@ impl FaceAnalyzer {
     /// Portrait redressé et empreinte d'un visage détecté.
     fn describe(recognizer: &mut Session, image: &RgbImage, detection: &Detection) -> Result<Face> {
         let (width, height) = (image.width() as f32, image.height() as f32);
-        let crop = align(image, &detection.landmarks);
+        let crop = align(image, &detection.landmarks, CROP_SIZE, 1.0);
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&crop)?;
         let [x, y, w, h] = detection.rect;
@@ -196,12 +199,9 @@ impl FaceAnalyzer {
             crop: jpeg,
         })
     }
-}
 
-impl FaceReader for FaceAnalyzer {
-    fn face_in(&self, path: &Path, turns: u8, bounds: [f32; 4]) -> Result<Face> {
-        // Pleine définition : le visage désigné est souvent petit.
-        let image = decode_turned(path, turns).context("image illisible")?.into_rgb8();
+    /// Le visage du cadre `bounds` (en fractions de l'image), avec ses repères.
+    fn locate(detector: &mut Session, image: &RgbImage, bounds: [f32; 4]) -> Result<Detection> {
         let (width, height) = (image.width() as f32, image.height() as f32);
         let drawn = [bounds[0] * width, bounds[1] * height, bounds[2] * width, bounds[3] * height];
         let [x, y, w, h] = drawn;
@@ -215,21 +215,37 @@ impl FaceReader for FaceAnalyzer {
             zone_w,
             zone_h,
         ];
+        let detected = Self::detect_in(detector, image, zone)?
+            .into_iter()
+            .filter(|found| overlap(&found.rect, &drawn) > 0.2)
+            .max_by(|a, b| overlap(&a.rect, &drawn).total_cmp(&overlap(&b.rect, &drawn)));
+        // À défaut (profil, visage flou ou masqué), on se fie au cadre tracé.
+        Ok(detected.unwrap_or_else(|| Detection {
+            rect: drawn,
+            landmarks: REFERENCE.map(|[rx, ry]| {
+                [x + rx / CROP_SIZE as f32 * w, y + ry / CROP_SIZE as f32 * h]
+            }),
+            score: 0.0,
+        }))
+    }
+}
+
+impl FaceReader for FaceAnalyzer {
+    fn face_in(&self, path: &Path, turns: u8, bounds: [f32; 4]) -> Result<Face> {
+        // Pleine définition : le visage désigné est souvent petit.
+        let image = decode_turned(path, turns).context("image illisible")?.into_rgb8();
         self.with_sessions(|sessions| {
-            let detected = Self::detect_in(&mut sessions.detector, &image, zone)?
-                .into_iter()
-                .filter(|found| overlap(&found.rect, &drawn) > 0.2)
-                .max_by(|a, b| overlap(&a.rect, &drawn).total_cmp(&overlap(&b.rect, &drawn)));
-            // À défaut (profil, visage flou ou masqué), on se fie au cadre tracé.
-            let detection = detected.unwrap_or_else(|| Detection {
-                rect: drawn,
-                landmarks: REFERENCE.map(|[rx, ry]| {
-                    [x + rx / CROP_SIZE as f32 * w, y + ry / CROP_SIZE as f32 * h]
-                }),
-                score: 0.0,
-            });
+            let detection = Self::locate(&mut sessions.detector, &image, bounds)?;
             Self::describe(&mut sessions.recognizer, &image, &detection)
         })
+    }
+
+    fn portrait_in(&self, path: &Path, turns: u8, bounds: [f32; 4], side: u32) -> Result<Picture> {
+        let image = decode_turned(path, turns).context("image illisible")?.into_rgb8();
+        let detection = self.with_sessions(|sessions| Self::locate(&mut sessions.detector, &image, bounds))?;
+        let portrait = align(&image, &detection.landmarks, side, SHOWN_FILL);
+        let rgba = image::DynamicImage::ImageRgb8(portrait).into_rgba8();
+        Ok(Picture { width: side, height: side, rgba: rgba.into_raw() })
     }
 }
 
@@ -302,11 +318,14 @@ fn fit_similarity(from: &[[f32; 2]; 5], to: &[[f32; 2]; 5]) -> ([f32; 2], [f32; 
     (a, t)
 }
 
-/// Portrait redressé : yeux, nez et bouche tombent sur [`REFERENCE`].
-fn align(image: &RgbImage, landmarks: &[[f32; 2]; 5]) -> RgbImage {
-    let (a, t) = fit_similarity(landmarks, &REFERENCE);
+/// Portrait redressé de `side` points de côté : yeux, nez et bouche tombent
+/// sur [`REFERENCE`], resserrée autour du centre du cadre par `fill`.
+fn align(image: &RgbImage, landmarks: &[[f32; 2]; 5], side: u32, fill: f32) -> RgbImage {
+    let (centre, scale) = (CROP_SIZE as f32 / 2.0, side as f32 / CROP_SIZE as f32);
+    let place = |at: f32| ((at - centre) * fill + centre) * scale;
+    let (a, t) = fit_similarity(landmarks, &REFERENCE.map(|[x, y]| [place(x), place(y)]));
     let norm = a[0] * a[0] + a[1] * a[1];
-    RgbImage::from_fn(CROP_SIZE, CROP_SIZE, |x, y| {
+    RgbImage::from_fn(side, side, |x, y| {
         // Transformation inverse : où ce pixel du portrait se trouve dans l'image.
         let (dx, dy) = (x as f32 - t[0], y as f32 - t[1]);
         let sx = (dx * a[0] + dy * a[1]) / norm;

@@ -73,12 +73,11 @@ impl Gallery {
                 commands.push(Command::NotOnPhoto);
             }
         }
-        let others = self.other_names(&ids);
-        commands.extend((0..others.len()).map(Command::IsRather));
         commands.extend([Command::TurnLeft, Command::TurnRight, Command::Reindex, Command::Trash]);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.menu = Some(PhotoMenu { ids, person: None, others, at, commands, cursor: 0, focus });
+        self.menu = Some(PhotoMenu { ids: ids.clone(), person: None, others: Vec::new(), at, commands, cursor: 0, focus });
+        self.offer_other_names(ids, cx);
         cx.notify();
     }
 
@@ -212,15 +211,23 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Prénoms à proposer à la place de la personne filtrée pour ces photos :
-    /// les autres personnes nommées, les plus ressemblantes d'abord.
-    fn other_names(&self, ids: &[MediaId]) -> Vec<String> {
+    /// Cherche en arrière-plan les prénoms à proposer à la place de la
+    /// personne filtrée, les plus ressemblants d'abord. Ils s'ajoutent au bas
+    /// du menu resté ouvert : les autres lignes gardent leur place.
+    fn offer_other_names(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
         const OFFERED: usize = 5;
-        let Some(person) = self.filtered_person() else { return Vec::new() };
-        let Ok(faces) = self.catalog.person_faces_on(person.id, ids) else { return Vec::new() };
-        let Some(&face) = faces.first() else { return Vec::new() };
-        let names = self.library.likely_names(Some(face)).unwrap_or_default();
-        names.into_iter().map(|(name, _)| name).filter(|name| Some(name) != person.name.as_ref()).take(OFFERED).collect()
+        let Some(person) = self.filtered_person() else { return };
+        let (person, own) = (person.id, person.name.clone());
+        let Ok(faces) = self.catalog.person_faces_on(person, &ids[..1]) else { return };
+        let Some(&face) = faces.first() else { return };
+        let library = self.library.clone();
+        Self::background(cx, move || library.likely_names(Some(face)), move |this, names, cx| {
+            let Some(menu) = this.menu.as_mut().filter(|menu| menu.person.is_none() && menu.ids == ids) else { return };
+            let names = names.unwrap_or_default().into_iter().map(|(name, _)| name);
+            menu.others = names.filter(|name| Some(name) != own.as_ref()).take(OFFERED).collect();
+            menu.commands.extend((0..menu.others.len()).map(Command::IsRather));
+            cx.notify();
+        });
     }
 
     fn turn(&mut self, ids: Vec<MediaId>, quarter_turns: u8, cx: &mut Context<Self>) {

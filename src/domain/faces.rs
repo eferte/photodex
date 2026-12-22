@@ -134,19 +134,21 @@ impl Groups {
     /// Fusions à faire entre groupes quasi identiques, sous la forme
     /// `(groupe absorbé, groupe conservé)`. Deux personnes nommées (`named`)
     /// ne sont jamais fusionnées entre elles, ni deux groupes présents sur une
-    /// même photo ; une personne nommée absorbe les anonymes, sinon le plus
+    /// même photo, ni deux groupes que l'utilisateur a dits différents
+    /// (`refused`) ; une personne nommée absorbe les anonymes, sinon le plus
     /// gros groupe l'emporte.
-    pub fn merges(&self, named: &HashSet<PersonId>) -> Vec<(PersonId, PersonId)> {
+    pub fn merges(&self, named: &HashSet<PersonId>, refused: &[(PersonId, PersonId)]) -> Vec<(PersonId, PersonId)> {
         let centroids: Vec<Vec<f32>> = self.groups.iter().map(Group::centroid).collect();
-        let mut pairs = Vec::new();
-        for a in 0..centroids.len() {
-            for b in a + 1..centroids.len() {
-                let score = similarity(&centroids[a], &centroids[b]);
-                if score >= SAME_GROUP {
-                    pairs.push((score, a, b));
-                }
-            }
-        }
+        let mut pairs: Vec<(f32, usize, usize)> = (0..centroids.len())
+            .into_par_iter()
+            .flat_map_iter(|a| {
+                let centroids = &centroids;
+                (a + 1..centroids.len()).filter_map(move |b| {
+                    let score = similarity(&centroids[a], &centroids[b]);
+                    (score >= SAME_GROUP).then_some((score, a, b))
+                })
+            })
+            .collect();
         pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
 
         // Chaque groupe pointe vers celui qui l'a absorbé (lui-même au départ).
@@ -158,6 +160,15 @@ impl Groups {
         for (group, face) in &self.faces {
             photos[*group].insert(face.media);
         }
+        // Pour chaque groupe, ceux qu'il a absorbés (lui compris) et ceux qu'il ne peut pas rejoindre.
+        let mut members: Vec<HashSet<usize>> = (0..self.groups.len()).map(|i| HashSet::from([i])).collect();
+        let mut foes: Vec<HashSet<usize>> = vec![HashSet::new(); self.groups.len()];
+        for (a, b) in refused {
+            if let (Some(&a), Some(&b)) = (self.index.get(a), self.index.get(b)) {
+                foes[a].insert(b);
+                foes[b].insert(a);
+            }
+        }
         let root = |kept_by: &[usize], mut i: usize| {
             while kept_by[i] != i {
                 i = kept_by[i];
@@ -166,7 +177,11 @@ impl Groups {
         };
         for (_, a, b) in pairs {
             let (a, b) = (root(&kept_by, a), root(&kept_by, b));
-            if a == b || (is_named[a] && is_named[b]) || !photos[a].is_disjoint(&photos[b]) {
+            if a == b
+                || (is_named[a] && is_named[b])
+                || !photos[a].is_disjoint(&photos[b])
+                || !foes[a].is_disjoint(&members[b])
+            {
                 continue;
             }
             let a_wins = if is_named[a] != is_named[b] { is_named[a] } else { sizes[a] >= sizes[b] };
@@ -175,6 +190,9 @@ impl Groups {
             sizes[kept] += sizes[absorbed];
             let absorbed_photos = std::mem::take(&mut photos[absorbed]);
             photos[kept].extend(absorbed_photos);
+            let (absorbed_members, absorbed_foes) = (std::mem::take(&mut members[absorbed]), std::mem::take(&mut foes[absorbed]));
+            members[kept].extend(absorbed_members);
+            foes[kept].extend(absorbed_foes);
         }
         (0..self.groups.len())
             .filter_map(|i| {
@@ -295,22 +313,30 @@ impl Review {
             .iter()
             .flat_map(|rival| rival.faces.iter().map(|placed| (rival.person, placed.face.media)))
             .collect();
+        let unsure: Vec<&Placed> = self.faces.iter().filter(|placed| !placed.confirmed).collect();
+        // Pour chaque visage, les rivales qu'il pourrait rejoindre ; le calcul est réparti sur les cœurs.
+        let likely: Vec<Vec<(PersonId, f32)>> = unsure
+            .par_iter()
+            .map(|placed| {
+                let stay = support(&placed.face, &own).map_or(0.0, |(mean, _)| mean);
+                rivals
+                    .iter()
+                    .filter_map(|(rival, sure, all)| {
+                        let seen = score(&placed.face, sure);
+                        let unseen = score(&placed.face, all).map(|score| score - UNSEEN_DOUBT);
+                        Some((rival.person, seen.into_iter().chain(unseen).max_by(f32::total_cmp)?))
+                    })
+                    .filter(|(_, score)| *score >= SAME_PERSON && *score - stay >= CLEARLY_OTHER)
+                    .collect()
+            })
+            .collect();
         let mut moves = Vec::new();
-        for placed in self.faces.iter().filter(|placed| !placed.confirmed) {
-            let stay = support(&placed.face, &own).map_or(0.0, |(mean, _)| mean);
-            let best = rivals
-                .iter()
-                .filter(|(rival, ..)| !on_photo.contains(&(rival.person, placed.face.media)))
-                .filter_map(|(rival, sure, all)| {
-                    let seen = score(&placed.face, sure);
-                    let unseen = score(&placed.face, all).map(|score| score - UNSEEN_DOUBT);
-                    Some((rival.person, seen.into_iter().chain(unseen).max_by(f32::total_cmp)?))
-                })
+        for (placed, likely) in unsure.into_iter().zip(likely) {
+            let best = likely
+                .into_iter()
+                .filter(|(person, _)| !on_photo.contains(&(*person, placed.face.media)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((person, score)) = best
-                && score >= SAME_PERSON
-                && score - stay >= CLEARLY_OTHER
-            {
+            if let Some((person, _)) = best {
                 on_photo.insert((person, placed.face.media));
                 moves.push((placed.id, person));
             }
@@ -441,15 +467,17 @@ mod tests {
             (4, [0.14, 0.99]),
         ]);
         // 2 rejoint 1 (plus gros) ; 3 est nommé et absorbe 4.
-        let mut merges = groups.merges(&HashSet::from([3]));
+        let mut merges = groups.merges(&HashSet::from([3]), &[]);
         merges.sort();
         assert_eq!(merges, vec![(2, 1), (4, 3)]);
+        // L'utilisateur a dit que 2 n'est pas 1 : seul 4 est absorbé.
+        assert_eq!(groups.merges(&HashSet::from([3]), &[(1, 2)]), vec![(4, 3)]);
         // Deux groupes vus sur la même photo sont deux personnes différentes.
         let together = [(1, [1.0, 0.0]), (2, [1.0, 0.0])]
             .map(|(person, embedding)| (person, KnownFace { media: 7_000, embedding: embedding.to_vec() }));
-        assert_eq!(Groups::new(together).merges(&HashSet::new()), vec![]);
+        assert_eq!(Groups::new(together).merges(&HashSet::new(), &[]), vec![]);
         // 3 et 4 tous deux nommés : pas de fusion entre eux.
-        assert_eq!(groups.merges(&HashSet::from([1, 2, 3, 4])), vec![]);
+        assert_eq!(groups.merges(&HashSet::from([1, 2, 3, 4]), &[]), vec![]);
     }
 
     /// Visages non confirmés d'empreintes `unsure`, numérotés à partir de 1,

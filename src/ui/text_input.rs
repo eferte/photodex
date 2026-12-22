@@ -1,11 +1,16 @@
 //! Champ de saisie sur une ligne (GPUI n'en fournit pas) : curseur déplaçable
 //! aux flèches et à la souris, sélection, mot par mot, copier-coller.
+//!
+//! Les touches de commande passent par `on_key`. Le texte tapé arrive du
+//! système par `Typing`, déjà composé : « ¨ » puis « i » donnent « ï ».
 
 use gpui::{
-    App, Bounds, ClipboardItem, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, ShapedLine, Stateful, TextRun, Window, canvas, div, prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, Context, FocusHandle, Hsla, InputHandler, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ShapedLine, Stateful, TextRun, UTF16Selection, WeakEntity, Window, canvas, div,
+    prelude::*, px, rgb, rgba,
 };
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 pub enum KeyOutcome {
@@ -99,6 +104,48 @@ fn replace(text: &mut String, caret: &mut Caret, inserted: &str) {
     *caret = Caret::at(start + inserted.len());
 }
 
+/// Position en octets de la position `utf16`, comptée en unités UTF-16 comme le fait le système.
+fn byte_offset(text: &str, utf16: usize) -> usize {
+    let mut passed = 0;
+    text.char_indices()
+        .find(|(_, c)| {
+            let at = passed;
+            passed += c.len_utf16();
+            at >= utf16
+        })
+        .map_or(text.len(), |(index, _)| index)
+}
+
+fn utf16_offset(text: &str, byte: usize) -> usize {
+    text[..byte].encode_utf16().count()
+}
+
+fn utf16_range(text: &str, bytes: Range<usize>) -> Range<usize> {
+    utf16_offset(text, bytes.start)..utf16_offset(text, bytes.end)
+}
+
+/// Écrit `typed` à la place de `range` (en UTF-16), sinon de la composition
+/// `pending`, sinon de la sélection. Si `composing`, ce texte attend sa suite :
+/// la fonction rend sa place, que la frappe suivante remplacera.
+fn type_over(
+    text: &mut String,
+    caret: &mut Caret,
+    pending: Option<Range<usize>>,
+    range: Option<Range<usize>>,
+    typed: &str,
+    composing: bool,
+) -> Option<Range<usize>> {
+    let range = range
+        .map(|range| byte_offset(text, range.start)..byte_offset(text, range.end))
+        .or(pending)
+        .unwrap_or_else(|| caret.range());
+    // Le champ tient sur une ligne.
+    let typed = typed.replace(['\n', '\r', '\t'], " ");
+    *caret = Caret { anchor: range.start, cursor: range.end };
+    replace(text, caret, &typed);
+    (composing && !typed.is_empty()).then_some(range.start..caret.cursor)
+}
+
 /// Efface la sélection ou, s'il n'y en a pas, jusqu'où mène `motion`.
 fn erase(text: &mut String, caret: &mut Caret, motion: Motion) {
     if caret.range().is_empty() {
@@ -120,6 +167,9 @@ pub struct TextInput {
     /// Défilement horizontal, quand le texte dépasse du champ.
     scroll: Rc<Cell<f32>>,
     dragging: Rc<Cell<bool>>,
+    /// Texte en cours de composition (accent en attente de sa lettre, IME) :
+    /// la frappe suivante le remplace.
+    composing: Cell<Option<(usize, usize)>>,
     /// États précédents, pour annuler, et états annulés, pour rétablir.
     earlier: History,
     later: History,
@@ -139,6 +189,7 @@ impl TextInput {
             bounds: Rc::default(),
             scroll: Rc::default(),
             dragging: Rc::default(),
+            composing: Cell::default(),
             earlier: Vec::new(),
             later: Vec::new(),
         }
@@ -153,8 +204,41 @@ impl TextInput {
         if *self.known.borrow() != self.text {
             self.known.replace(self.text.clone());
             self.caret.set(Caret::at(self.text.len()));
+            self.composing.set(None);
         }
         self.caret.get().within(&self.text)
+    }
+
+    fn composing(&self) -> Option<Range<usize>> {
+        self.caret();
+        self.composing.get().map(|(start, end)| start..end)
+    }
+
+    fn remember(&mut self, before: String, caret: Caret) {
+        if self.text != before {
+            self.earlier.push((before, caret));
+            if self.earlier.len() > HISTORY {
+                self.earlier.remove(0);
+            }
+            self.later.clear();
+        }
+    }
+
+    fn write(&mut self, range: Option<Range<usize>>, typed: &str, composing: bool) {
+        let was = self.caret();
+        let pending = self.composing();
+        // L'annulation revient au texte d'avant la composition.
+        let mut before = self.text.clone();
+        if let Some(pending) = pending.clone() {
+            before.replace_range(pending, "");
+        }
+        let mut caret = was;
+        let pending = type_over(&mut self.text, &mut caret, pending, range, typed, composing);
+        self.settle(caret);
+        self.composing.set(pending.map(|pending| (pending.start, pending.end)));
+        if !composing {
+            self.remember(before, was);
+        }
     }
 
     fn settle(&self, caret: Caret) {
@@ -251,27 +335,23 @@ impl TextInput {
                 }
                 KeyOutcome::Edited
             }
-            _ => match &keystroke.key_char {
-                Some(typed) if !modifiers.platform && !modifiers.control => {
-                    replace(&mut self.text, &mut caret, typed);
-                    KeyOutcome::Edited
-                }
-                _ => return KeyOutcome::Ignored,
-            },
+            // Le texte tapé arrive par `Typing`, une fois composé par le système.
+            _ => return KeyOutcome::Ignored,
         };
-        if self.text != before {
-            self.earlier.push((before, self.caret.get()));
-            if self.earlier.len() > HISTORY {
-                self.earlier.remove(0);
-            }
-            self.later.clear();
-        }
+        self.composing.set(None);
+        self.remember(before, self.caret.get());
         self.settle(caret);
         outcome
     }
 
     /// Le champ, à compléter par l'appelant avec `.on_key_down(...)`.
-    pub fn render(&self, id: &'static str, placeholder: &'static str, window: &Window) -> Stateful<gpui::Div> {
+    pub fn render<V: 'static>(
+        &self,
+        id: &'static str,
+        placeholder: &'static str,
+        window: &Window,
+        typing: Typing<V>,
+    ) -> Stateful<gpui::Div> {
         let focused = self.focus.is_focused(window);
         let caret = self.caret();
         self.settle(caret);
@@ -355,6 +435,7 @@ impl TextInput {
             .border_color(if focused { rgb(0x4a8fe0) } else { rgb(0x3a3a3a) })
             .cursor_text()
             .child(canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().size_full())
+            .child(typing.listen(&self.focus))
             .child(content)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, _| {
                 let index = press(event.position.x, window);
@@ -376,6 +457,115 @@ impl TextInput {
                 }
             })
             .on_mouse_up(MouseButton::Left, move |_, _, _| released.set(false))
+    }
+}
+
+type Field<V> = fn(&mut V) -> Option<&mut TextInput>;
+type Hook<V> = fn(&mut V, &mut Window, &mut Context<V>);
+
+/// Branche un champ de la vue `V` sur la saisie du système : frappe, accents
+/// composés de deux touches, IME, panneau d'émojis.
+pub struct Typing<V> {
+    view: WeakEntity<V>,
+    field: Field<V>,
+    before: Option<Hook<V>>,
+}
+
+/// Le texte tapé ira dans le champ que rend `field` ; `None` le refuse.
+pub fn typing<V: 'static>(cx: &Context<V>, field: Field<V>) -> Typing<V> {
+    Typing { view: cx.weak_entity(), field, before: None }
+}
+
+impl<V: 'static> Typing<V> {
+    /// `hook` est appelé juste avant chaque écriture dans le champ.
+    pub fn before(mut self, hook: Hook<V>) -> Self {
+        self.before = Some(hook);
+        self
+    }
+
+    /// Élément sans dimension : tant que `focus` a le focus, le texte tapé va au champ.
+    pub fn listen(self, focus: &FocusHandle) -> impl IntoElement + use<V> {
+        let focus = focus.clone();
+        canvas(|_, _, _| {}, move |_, _, window, cx| window.handle_input(&focus, self, cx)).absolute().size_0()
+    }
+
+    fn read<R>(&self, cx: &mut App, read: impl FnOnce(&TextInput) -> R) -> Option<R> {
+        let field = self.field;
+        self.view.update(cx, |view, _| field(view).map(|input| read(input))).ok().flatten()
+    }
+
+    fn write(&self, range: Option<Range<usize>>, typed: &str, composing: bool, window: &mut Window, cx: &mut App) {
+        let (field, before) = (self.field, self.before);
+        self.view
+            .update(cx, |view, cx| {
+                if field(view).is_none() {
+                    return;
+                }
+                if let Some(before) = before {
+                    before(view, window, cx);
+                }
+                if let Some(input) = field(view) {
+                    input.write(range, typed, composing);
+                }
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
+impl<V: 'static> InputHandler for Typing<V> {
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, cx: &mut App) -> Option<UTF16Selection> {
+        self.read(cx, |input| {
+            let caret = input.caret();
+            UTF16Selection { range: utf16_range(&input.text, caret.range()), reversed: caret.cursor < caret.anchor }
+        })
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.read(cx, |input| input.composing().map(|range| utf16_range(&input.text, range))).flatten()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        let (text, bytes) = self.read(cx, |input| {
+            let bytes = byte_offset(&input.text, range.start)..byte_offset(&input.text, range.end);
+            (input.text[bytes.clone()].to_string(), utf16_range(&input.text, bytes))
+        })?;
+        *adjusted = Some(bytes);
+        Some(text)
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut App) {
+        self.write(range, text, false, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.write(range, text, true, window, cx);
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut App) {
+        self.read(cx, |input| input.composing.set(None));
+    }
+
+    /// Place du champ, où le système ouvre la fenêtre de l'IME.
+    fn bounds_for_range(&mut self, _: Range<usize>, _: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.read(cx, |input| input.bounds.get())
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> {
+        None
     }
 }
 
@@ -410,6 +600,34 @@ mod tests {
         assert_eq!(text, "Paulette");
         erase(&mut text, &mut caret, Motion::Right);
         assert_eq!(text, "aulette");
+    }
+
+    #[test]
+    fn a_pending_accent_is_replaced_by_the_composed_letter() {
+        let (mut text, mut caret) = ("Ma".to_string(), Caret::at(2));
+        // Sur Mac, « ¨ » s'affiche en attendant sa lettre ; « ï » prend sa place.
+        let pending = type_over(&mut text, &mut caret, None, None, "¨", true);
+        assert_eq!((text.as_str(), pending.clone()), ("Ma¨", Some(2..4)));
+        let pending = type_over(&mut text, &mut caret, pending, None, "ï", false);
+        assert_eq!((text.as_str(), pending.clone(), caret), ("Maï", None, Caret::at(4)));
+        // Sous Windows, « ï » arrive d'un coup, à la place de la sélection.
+        caret = Caret { anchor: 0, cursor: 2 };
+        type_over(&mut text, &mut caret, None, None, "Hélo", false);
+        assert_eq!((text.as_str(), caret), ("Héloï", Caret::at(5)));
+        // Le système désigne parfois lui-même, en UTF-16, ce qu'il remplace.
+        type_over(&mut text, &mut caret, None, Some(4..5), "ïse\n", false);
+        assert_eq!(text, "Héloïse ");
+    }
+
+    #[test]
+    fn the_system_counts_in_utf16_and_the_field_in_bytes() {
+        // « ï » : 2 octets, 1 unité UTF-16. « 😀 » : 4 octets, 2 unités.
+        let text = "Maïa 😀!";
+        assert_eq!(byte_offset(text, 3), 4);
+        assert_eq!(byte_offset(text, 7), 10);
+        assert_eq!(byte_offset(text, 99), text.len());
+        assert_eq!(utf16_range(text, 2..4), 2..3);
+        assert_eq!(utf16_range(text, 0..text.len()), 0..8);
     }
 
     #[test]

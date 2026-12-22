@@ -1,11 +1,15 @@
 //! Cœur métier : aucune dépendance vers SQLite, le système de fichiers, GPUI ou
 //! un moteur d'IA. Tout ce qui est technique passe par les ports ([`ports`]).
 
+pub mod age;
 pub mod avatar;
+pub mod calendar;
 pub mod cutout;
 pub mod edit;
 pub mod faces;
+pub mod mosaic;
 pub mod parallax;
+pub mod portraits;
 pub mod ports;
 pub mod search;
 pub mod effects;
@@ -26,6 +30,8 @@ pub struct Album {
     pub id: AlbumId,
     pub name: String,
     pub count: usize,
+    /// Album vivant : la recherche dont il montre les résultats du moment.
+    pub query: Option<String>,
 }
 
 /// Fichiers RAW lus par leur aperçu JPEG intégré.

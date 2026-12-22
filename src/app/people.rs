@@ -1,0 +1,201 @@
+//! Visages et personnes : nommer, corriger, regrouper, réexaminer.
+
+use super::{FaceReport, Library, Reviewed};
+use crate::domain::faces::Groups;
+use crate::domain::ports::Catalog;
+use crate::domain::{MediaId, PersonId};
+use anyhow::{Context as _, Result};
+use std::collections::HashSet;
+use std::sync::atomic::Ordering::Relaxed;
+
+impl Library {
+    /// Enregistre et nomme un visage que l'utilisateur a entouré à la main
+    /// (`bounds` en fractions de l'image).
+    pub fn tag_face(&self, media: MediaId, bounds: [f32; 4], name: &str) -> Result<()> {
+        let reader = self.readers.face_reader.as_ref().context("les modèles de visages sont absents")?;
+        let mut catalog = self.catalog()?;
+        // Un visage déjà connu à cet endroit (par exemple d'une personne mise à
+        // la corbeille, donc sans cadre) est nommé tel quel, avec tout son groupe.
+        let id = match catalog.face_at(media, bounds)? {
+            Some(known) => known,
+            None => {
+                let face = reader.face_in(&catalog.media_path(media)?, catalog.media_turns(media)?, bounds)?;
+                catalog.add_face(media, &face)?
+            }
+        };
+        catalog.name_face(id, name)?;
+        self.merge_due.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Donne un nom au visage `face`. Les groupes d'inconnus qui lui
+    /// ressemblent nettement le rejoindront au prochain [`Self::review`].
+    pub fn name_face(&self, face: crate::domain::FaceId, name: &str) -> Result<()> {
+        self.catalog()?.name_face(face, name)?;
+        self.merge_due.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Dit que, sur ces médias, `person` est en fait `name` : ses visages y
+    /// changent de personne. Rend leur nombre.
+    pub fn rename_faces(&self, person: PersonId, media: &[MediaId], name: &str) -> Result<usize> {
+        let mut catalog = self.catalog()?;
+        let faces = catalog.person_faces_on(person, media)?;
+        for face in &faces {
+            catalog.name_face(*face, name)?;
+        }
+        self.merge_due.store(true, Relaxed);
+        Ok(faces.len())
+    }
+
+    pub fn detach_face(&self, face: crate::domain::FaceId) -> Result<()> {
+        self.catalog()?.detach_face(face)
+    }
+
+    /// Réexamine les personnes que l'utilisateur a corrigées et fond dans
+    /// celles qu'il vient de nommer les inconnus qui leur ressemblent. Une
+    /// indexation en cours s'en charge elle-même, à la fin du lot qu'elle traite.
+    pub fn review(&self) -> Result<()> {
+        let _turn = match self.indexing.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.review_due.store(true, Relaxed);
+                return Ok(());
+            }
+        };
+        self.follow_corrections(self.catalog()?.as_mut())
+    }
+
+    pub(super) fn follow_corrections(&self, catalog: &mut dyn Catalog) -> Result<()> {
+        self.review_waiting(catalog)?;
+        if self.merge_due.swap(false, Relaxed) {
+            merge_lookalikes(catalog)?;
+        }
+        Ok(())
+    }
+
+    /// Prénoms à proposer pour un visage : toutes les personnes nommées, de
+    /// la plus à la moins ressemblante à `face` avec leur ressemblance, puis
+    /// les autres, les plus photographiées d'abord. Sans `face` (cadre tracé
+    /// à la main, pas encore lu), seulement ce dernier ordre.
+    pub fn likely_names(&self, face: Option<crate::domain::FaceId>) -> Result<Vec<(String, Option<f32>)>> {
+        let catalog = self.catalog()?;
+        let mut named: Vec<(PersonId, String)> =
+            catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
+        let print = match face {
+            Some(face) => catalog.face_print(face)?,
+            None => None,
+        };
+        let Some(print) = print else {
+            return Ok(named.into_iter().map(|(_, name)| (name, None)).collect());
+        };
+        let mut names = Vec::with_capacity(named.len());
+        for (person, score) in Groups::new(catalog.assigned_faces(false)?).ranked(&print) {
+            if let Some(at) = named.iter().position(|(id, _)| *id == person) {
+                names.push((named.remove(at).1, Some(score)));
+            }
+        }
+        names.extend(named.into_iter().map(|(_, name)| (name, None)));
+        Ok(names)
+    }
+
+    /// Mesure le regroupement des visages sur ce que l'utilisateur a nommé et corrigé.
+    pub fn face_report(&self) -> Result<FaceReport> {
+        let catalog = self.catalog()?;
+        let names: std::collections::HashMap<PersonId, String> =
+            catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
+        let named: HashSet<PersonId> = names.keys().copied().collect();
+        let nearest = Groups::new(catalog.assigned_faces(false)?)
+            .nearest(&named, 10)
+            .into_iter()
+            .map(|(a, b, score)| (names[&a].clone(), names[&b].clone(), score))
+            .collect();
+        let refusals = catalog.refused_faces()?;
+        let (refused, confirmed) = crate::domain::faces::calibrate(&catalog.confirmed_faces()?, &refusals);
+        Ok(FaceReport { nearest, refusals: refusals.len(), refused, confirmed })
+    }
+
+    /// Les réexamens terminés depuis le dernier appel.
+    pub fn take_reviewed(&self) -> Vec<Reviewed> {
+        std::mem::take(&mut *self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub(super) fn review_waiting(&self, catalog: &mut dyn Catalog) -> Result<()> {
+        self.review_due.store(false, Relaxed);
+        for person in catalog.reviews_waiting()? {
+            let review = catalog.review_of(person)?;
+            let moves = review.moves();
+            catalog.assign_faces(&moves)?;
+            catalog.finish_review(person, review.stamp)?;
+            let moved: Vec<(Option<String>, usize)> = review
+                .rivals
+                .iter()
+                .map(|rival| (rival.name.clone(), moves.iter().filter(|(_, to)| *to == rival.person).count()))
+                .filter(|(_, count)| *count > 0)
+                .collect();
+            if !moved.is_empty() {
+                let mut reviewed = self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                reviewed.push(Reviewed { name: review.name, moved });
+            }
+        }
+        Ok(())
+    }
+
+    /// Autres groupes de visages qui ressemblent à `person`, du plus au moins
+    /// ressemblant : des candidats à fusionner avec elle.
+    pub fn similar_people(&self, person: PersonId) -> Result<Vec<crate::domain::Person>> {
+        let catalog = self.catalog()?;
+        let named = protected_people(catalog.as_ref())?;
+        // Visages isolés compris, pour pouvoir les rattacher d'un clic ; les
+        // groupes trop flous restent cachés.
+        let mut offered: std::collections::HashMap<PersonId, crate::domain::Person> =
+            catalog.mergeable_people()?.into_iter().map(|person| (person.id, person)).collect();
+        // Ni ceux que l'utilisateur a déjà dits différents d'elle.
+        let mut excluded = named;
+        for (a, b) in catalog.refused_pairs()? {
+            if a == person || b == person {
+                excluded.extend([a, b]);
+            }
+        }
+        let similar = Groups::new(catalog.assigned_faces(false)?).similar_to(person, &excluded);
+        Ok(similar.into_iter().filter_map(|id| offered.remove(&id)).collect())
+    }
+}
+
+/// Rattache chaque nouveau visage à la personne qui lui ressemble le plus, ou
+/// crée une nouvelle personne.
+pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
+    let unassigned = catalog.unassigned_faces()?;
+    if unassigned.is_empty() {
+        return Ok(());
+    }
+    // Corbeille comprise : un nouveau visage d'une personne écartée la rejoint
+    // au lieu d'être proposé à nouveau.
+    let mut groups = Groups::new(catalog.assigned_faces(true)?);
+    let mut assignments = Vec::with_capacity(unassigned.len());
+    for (id, face) in unassigned {
+        let person = match groups.closest(&face) {
+            Some(person) => person,
+            None => catalog.create_person()?,
+        };
+        groups.add(person, face);
+        assignments.push((id, person));
+    }
+    catalog.assign_faces(&assignments)
+}
+
+/// Personnes à ne jamais fondre dans une autre, voir [`Catalog::protected_people`].
+fn protected_people(catalog: &dyn Catalog) -> Result<HashSet<PersonId>> {
+    Ok(catalog.protected_people()?.into_iter().collect())
+}
+
+/// Fusionne les groupes de visages quasi identiques.
+pub(super) fn merge_lookalikes(catalog: &mut dyn Catalog) -> Result<()> {
+    let named = protected_people(catalog)?;
+    let refused = catalog.refused_pairs()?;
+    for (absorbed, kept) in Groups::new(catalog.assigned_faces(false)?).merges(&named, &refused) {
+        catalog.merge_persons(absorbed, kept, false)?;
+    }
+    Ok(())
+}

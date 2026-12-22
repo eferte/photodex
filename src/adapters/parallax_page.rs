@@ -6,7 +6,6 @@ use crate::domain::parallax::{AMPLITUDE, DepthMap, FOCUS, ZOOM};
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use image::imageops::FilterType;
-use std::io::Write as _;
 use std::path::Path;
 
 /// Grand côté de la photo dans la page : net sur un écran, léger à charger.
@@ -171,13 +170,5 @@ pub fn save(picture: &Picture, depth: &DepthMap, title: &str, path: &Path) -> Re
         .replace("{{focus}}", &literal(FOCUS))
         .replace("{{photo}}", &encode(&jpeg))
         .replace("{{depth}}", &encode(png.get_ref()));
-    // `create_new` : on n'écrase jamais un fichier existant.
-    let mut file = std::fs::File::create_new(path)
-        .with_context(|| format!("création de {}", path.display()))?;
-    let written = file.write_all(page.as_bytes());
-    if written.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-    }
-    Ok(written?)
+    super::imaging::write_new(path, page.as_bytes())
 }

@@ -1,4 +1,8 @@
+mod keepsakes;
+mod portraits;
+
 use crate::domain::faces::{BLURRY, KnownFace, Placed, Review, Rival, overlap};
+use crate::domain::portraits::{Expression, Portrait};
 use crate::domain::ports::Catalog;
 use crate::domain::{
     FaceId, FaceTag, FileStamp, Finding, FoundFile, Media, MediaId, MediaKind, Person, PersonId,
@@ -96,6 +100,20 @@ const SCHEMA: &str = "
         person_id INTEGER PRIMARY KEY,
         stamp     INTEGER NOT NULL
     );
+    -- Expression lue sur un portrait : avance d'une phrase sur son contraire.
+    CREATE TABLE IF NOT EXISTS face_expressions(
+        face_id INTEGER PRIMARY KEY,
+        smile   REAL NOT NULL,
+        grimace REAL NOT NULL,
+        blink   REAL NOT NULL,
+        gaze    REAL NOT NULL
+    );
+    -- Photos déjà envoyées de la part d'une personne : un envoi ne les reprend pas.
+    CREATE TABLE IF NOT EXISTS sent_media(
+        person_id INTEGER NOT NULL,
+        media_id  INTEGER NOT NULL,
+        PRIMARY KEY(person_id, media_id)
+    ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS faces_media ON faces(media_id);
     CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
 ";
@@ -156,6 +174,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("faces", "confirmed")? {
         tx.execute_batch("ALTER TABLE faces ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0")?;
     }
+    // Date de naissance, 'YYYY-MM-DD'.
+    if !has("persons", "birth")? {
+        tx.execute_batch("ALTER TABLE persons ADD COLUMN birth TEXT")?;
+    }
+    // Album vivant : la recherche dont il montre les résultats.
+    if !has("albums", "query")? {
+        tx.execute_batch("ALTER TABLE albums ADD COLUMN query TEXT")?;
+    }
+    // La liste des personnes se lit dans cet index, sans ouvrir chaque visage.
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS faces_listing ON faces(person_id, media_id, sharpness, manual)")?;
     Ok(tx.commit()?)
 }
 
@@ -177,7 +205,9 @@ fn forget_orphans(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM face_rejections
          WHERE face_id NOT IN (SELECT id FROM faces) OR person_id NOT IN (SELECT id FROM persons);
-         DELETE FROM face_reviews WHERE person_id NOT IN (SELECT id FROM persons);",
+         DELETE FROM face_reviews WHERE person_id NOT IN (SELECT id FROM persons);
+         DELETE FROM face_expressions WHERE face_id NOT IN (SELECT id FROM faces);
+         DELETE FROM sent_media WHERE person_id NOT IN (SELECT id FROM persons);",
     )
 }
 
@@ -260,6 +290,11 @@ fn absorb(conn: &Connection, absorbed: PersonId, kept: PersonId, undoable: bool)
         )?;
     }
     conn.execute("UPDATE faces SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
+    conn.execute(
+        "UPDATE persons SET birth = coalesce(birth, (SELECT birth FROM persons WHERE id = ?1)) WHERE id = ?2",
+        [absorbed, kept],
+    )?;
+    conn.execute("UPDATE OR IGNORE sent_media SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
     conn.execute("DELETE FROM persons WHERE id = ?1", [absorbed])?;
     // Les refus suivent la personne ; ceux que la fusion contredit tombent.
     conn.execute("UPDATE OR IGNORE face_rejections SET person_id = ?2 WHERE person_id = ?1", [absorbed, kept])?;
@@ -361,6 +396,7 @@ impl Catalog for SqliteCatalog {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             "DELETE FROM face_rejections;
+             DELETE FROM face_expressions;
              DELETE FROM face_reviews;
              DELETE FROM merge_log;
              DELETE FROM faces;
@@ -832,6 +868,49 @@ impl Catalog for SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn refuse_lookalike(&mut self, person: PersonId, other: PersonId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO face_rejections(face_id, person_id) SELECT id, ?1 FROM faces WHERE person_id = ?2",
+            [person, other],
+        )?;
+        tx.execute(REQUEST_REVIEW, [person])?;
+        Ok(tx.commit()?)
+    }
+
+    fn refused_pairs(&self) -> Result<Vec<(PersonId, PersonId)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT r.person_id, f.person_id FROM face_rejections r JOIN faces f ON f.id = r.face_id
+             WHERE f.person_id IS NOT NULL AND f.person_id != r.person_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn portraits(&self, person: PersonId) -> Result<Vec<Portrait>> {
+        Ok(portraits::of(&self.conn, person)?)
+    }
+
+    fn record_expressions(&mut self, read: &[(FaceId, Expression)]) -> Result<()> {
+        Ok(portraits::record_expressions(&mut self.conn, read)?)
+    }
+
+    fn birth(&self, person: PersonId) -> Result<Option<String>> {
+        Ok(keepsakes::birth(&self.conn, person)?)
+    }
+
+    fn set_birth(&mut self, person: PersonId, birth: Option<&str>) -> Result<()> {
+        Ok(keepsakes::set_birth(&self.conn, person, birth)?)
+    }
+
+    fn sent_media(&self, person: PersonId) -> Result<Vec<MediaId>> {
+        Ok(keepsakes::sent(&self.conn, person)?)
+    }
+
+    fn record_sent(&mut self, person: PersonId, ids: &[MediaId]) -> Result<()> {
+        Ok(keepsakes::record_sent(&mut self.conn, person, ids)?)
+    }
+
     fn finish_review(&mut self, person: PersonId, stamp: i64) -> Result<()> {
         self.conn.execute("DELETE FROM face_reviews WHERE person_id = ?1 AND stamp = ?2", [person, stamp])?;
         Ok(())
@@ -969,9 +1048,12 @@ impl Catalog for SqliteCatalog {
         let mut stmt = self.conn.prepare(
             "SELECT a.id, a.name, (SELECT count(*) FROM album_media am JOIN media m ON m.id = am.media_id
                                    WHERE am.album_id = a.id AND m.missing = 0)
+                    , a.query
              FROM albums a ORDER BY a.name COLLATE NOCASE",
         )?;
-        let rows = stmt.query_map([], |r| Ok(crate::domain::Album { id: r.get(0)?, name: r.get(1)?, count: r.get::<_, i64>(2)? as usize }))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::domain::Album { id: r.get(0)?, name: r.get(1)?, count: r.get::<_, i64>(2)? as usize, query: r.get(3)? })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1007,6 +1089,11 @@ impl Catalog for SqliteCatalog {
             };
         }
         Ok(tx.commit()?)
+    }
+
+    fn set_album_query(&mut self, album: crate::domain::AlbumId, query: &str) -> Result<()> {
+        self.conn.execute("UPDATE albums SET query = ?2 WHERE id = ?1", params![album, query.trim()])?;
+        Ok(())
     }
 
     fn texts(&self) -> Result<Vec<(MediaId, String)>> {
@@ -1298,6 +1385,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_lookalike_is_remembered_until_the_user_merges_it() {
+        let (mut catalog, paulette, faces) = crowd(2);
+        let other = catalog.create_person().unwrap();
+        catalog.assign_faces(&[(faces[0], other)]).unwrap();
+        assert!(catalog.refused_pairs().unwrap().is_empty());
+
+        catalog.refuse_lookalike(paulette, other).unwrap();
+        assert_eq!(catalog.refused_pairs().unwrap(), [(paulette, other)]);
+        assert_eq!(catalog.reviews_waiting().unwrap(), [paulette]);
+        // Refuser n'est pas ranger : le visage reste un exemple incertain.
+        assert!(catalog.confirmed_faces().unwrap().is_empty());
+
+        // L'utilisateur se ravise et fusionne quand même : le refus tombe.
+        catalog.merge_persons(other, paulette, true).unwrap();
+        assert!(catalog.refused_pairs().unwrap().is_empty());
+        assert!(catalog.refused_faces().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_face_given_back_is_no_longer_refused() {
         let (mut catalog, paulette, faces) = crowd(1);
         catalog.name_face(faces[0], "Zoé").unwrap();
@@ -1355,5 +1461,39 @@ mod tests {
         catalog.trash_person(stranger, false).unwrap();
         assert_eq!(catalog.faces_in(1).unwrap().len(), 2);
         assert!(catalog.people(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_said_of_a_person_follows_her_into_a_merge() {
+        let (mut catalog, paulette, other) = catalog();
+        assert_eq!(catalog.birth(other).unwrap(), None);
+        catalog.set_birth(other, Some("2019-03-12")).unwrap();
+        catalog.record_sent(other, &[1]).unwrap();
+        catalog.record_sent(other, &[1]).unwrap();
+        catalog.merge_persons(other, paulette, true).unwrap();
+        assert_eq!(catalog.birth(paulette).unwrap().as_deref(), Some("2019-03-12"));
+        assert_eq!(catalog.sent_media(paulette).unwrap(), [1]);
+        catalog.set_birth(paulette, None).unwrap();
+        assert_eq!(catalog.birth(paulette).unwrap(), None);
+    }
+
+    #[test]
+    fn a_portrait_carries_its_expression_once_read() {
+        let (mut catalog, paulette, _) = catalog();
+        let portraits = catalog.portraits(paulette).unwrap();
+        assert_eq!((portraits.len(), portraits[0].media, portraits[0].expression), (1, 1, None));
+        assert_eq!(portraits[0].taken_at, "2024-01-01 00:00:00");
+        let seen = Expression { smile: 0.05, grimace: -0.01, blink: -0.02, gaze: 0.03 };
+        catalog.record_expressions(&[(portraits[0].face, seen)]).unwrap();
+        assert_eq!(catalog.portraits(paulette).unwrap()[0].expression, Some(seen));
+    }
+
+    #[test]
+    fn a_live_album_keeps_its_search() {
+        let (mut catalog, ..) = catalog();
+        let album = catalog.create_album("plage").unwrap();
+        assert_eq!(catalog.albums().unwrap()[0].query, None);
+        catalog.set_album_query(album, " Paulette à la plage ").unwrap();
+        assert_eq!(catalog.albums().unwrap()[0].query.as_deref(), Some("Paulette à la plage"));
     }
 }

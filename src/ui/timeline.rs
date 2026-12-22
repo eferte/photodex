@@ -3,7 +3,7 @@
 use super::Gallery;
 use super::icons::{ACTIVE, reachable};
 use super::scope::Scope;
-use super::text_input::KeyOutcome;
+use super::text_input::{KeyOutcome, typing};
 use crate::domain::timeline::{self, Event};
 use gpui::{Context, KeyDownEvent, ScrollStrategy, Window, div, prelude::*, px, rgb, rgba};
 
@@ -20,7 +20,7 @@ impl Gallery {
     /// Vrai quand la grille est classée par date : la frise a alors un sens.
     fn chronological(&self) -> bool {
         match self.scope {
-            Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_) => false,
+            Scope::Bursts | Scope::Copies | Scope::Failed | Scope::Similar(_) | Scope::BestOf(..) => false,
             Scope::All => self.search.results.is_none(),
             _ => true,
         }
@@ -46,7 +46,16 @@ impl Gallery {
             false => Vec::new(),
         };
         let several_years = self.timeline.months.first().map(|month| month.year) != self.timeline.months.last().map(|month| month.year);
-        self.timeline.month_starts = self.timeline.months.iter().map(|month| (month.first, month.label(several_years))).collect();
+        // Naissance connue : chaque mois dit aussi l'âge de la personne choisie.
+        let aged = |first: usize| {
+            let taken_at = self.timeline.dates.get(self.ids.get(first)?)?;
+            Some(crate::domain::age::label(crate::domain::age::months_old(self.keepsakes.born.as_deref()?, taken_at)?))
+        };
+        let label = |month: &timeline::Month| match aged(month.first) {
+            Some(age) => format!("{} · {age}", month.label(several_years)),
+            None => month.label(several_years),
+        };
+        self.timeline.month_starts = self.timeline.months.iter().map(|month| (month.first, label(month))).collect();
     }
 
     /// Largeur prise par la frise et la liste des événements.
@@ -191,7 +200,7 @@ impl Gallery {
             .collect();
         let rename = shown.is_some().then(|| {
             self.timeline.name
-                .render("event-name", "Nommer cet événement", window)
+                .render("event-name", "Nommer cet événement", window, typing(cx, |this| Some(&mut this.timeline.name)))
                 .min_w(px(EVENTS_WIDTH - 24.0))
                 .on_key_down(cx.listener(Self::on_event_key))
         });

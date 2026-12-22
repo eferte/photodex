@@ -2,7 +2,8 @@
 
 use super::Gallery;
 use super::icons::{FOCUS, reachable};
-use super::text_input::KeyOutcome;
+use super::scope::Scope;
+use super::text_input::{KeyOutcome, Typing, typing};
 use super::thumbs::Source;
 use crate::app::Reviewed;
 use crate::domain::PersonId;
@@ -52,6 +53,9 @@ impl Gallery {
 
     /// Après le nommage ou le retrait d'un visage : annonce le réexamen s'il y en a un.
     pub(super) fn face_corrected(&mut self) {
+        // Même sans réexamen, les inconnus qui ressemblent à la personne nommée restent à lui rattacher.
+        let now = Instant::now();
+        self.people.corrected = Some((self.people.corrected.map_or(now, |(first, _)| first), now));
         if self.reviews_awaited() {
             self.tell(format!("Correction notée. {FOLLOWING}"));
         }
@@ -90,6 +94,11 @@ impl Gallery {
 
     /// Filtre la grille sur `selected`, ou sur personne.
     pub(super) fn show_person(&mut self, selected: Option<PersonId>, cx: &mut Context<Self>) {
+        // Une sélection de portraits ne vaut que pour la personne qu'on quitte.
+        if matches!(self.scope, Scope::BestOf(person, _) if Some(person) != selected) {
+            self.scope = Scope::All;
+            self.search.results = None;
+        }
         self.people.selected = selected;
         self.people.name.text = self
             .people
@@ -103,18 +112,14 @@ impl Gallery {
     }
 
     /// Une lettre tapée dans le bandeau nomme la personne choisie : elle part
-    /// dans le champ du nom, qui prend le focus. Vrai si la touche a servi.
-    pub(super) fn type_name(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let modifiers = event.keystroke.modifiers;
-        let typed = event.keystroke.key_char.as_ref().is_some_and(|text| !text.chars().any(char::is_control));
-        if !typed || modifiers.control || modifiers.platform || self.people.selected.is_none() || self.people.trash_view {
-            return false;
-        }
-        // Comme un renommage : ce qu'on tape remplace le nom affiché.
-        self.people.name.text.clear();
-        self.people.name.focus(window, cx);
-        self.people.name.on_key(event, cx);
-        true
+    /// dans le champ du nom, qui prend le focus.
+    fn typing_from_strip(&self, cx: &Context<Self>) -> Typing<Self> {
+        typing(cx, |this| (this.people.selected.is_some() && !this.people.trash_view).then_some(&mut this.people.name))
+            .before(|this, window, cx| {
+                // Comme un renommage : ce qu'on tape remplace le nom affiché.
+                this.people.name.text.clear();
+                this.people.name.focus(window, cx);
+            })
     }
 
     /// Cherche les groupes qui ressemblent à la personne sélectionnée.
@@ -135,6 +140,24 @@ impl Gallery {
         self.reviews_awaited();
         self.find_lookalikes();
         self.reload(cx);
+    }
+
+    /// Dit que `other` n'est pas la personne sélectionnée : il n'est plus proposé pour elle.
+    fn refuse_lookalike(&mut self, other: PersonId, cx: &mut Context<Self>) {
+        let Some(selected) = self.filtered_person().filter(|person| Some(person.id) == self.people.selected) else { return };
+        let (said, undo) = match &selected.name {
+            Some(name) => (format!("ce n'est pas {name}"), format!("donnez-lui le nom « {name} »")),
+            None => ("ce n'est pas la même personne".to_string(), "donnez le même nom aux deux personnes".to_string()),
+        };
+        match self.catalog.refuse_lookalike(selected.id, other) {
+            Err(err) => self.report("Le refus", &err),
+            Ok(()) => {
+                let following = if self.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
+                self.notice = Some(format!("C'est noté : {said}.{following} Pour revenir en arrière : {undo}."));
+            }
+        }
+        self.find_lookalikes();
+        cx.notify();
     }
 
     /// Met la personne à la corbeille, ou l'en ressort si on regarde la corbeille.
@@ -188,28 +211,29 @@ impl Gallery {
     /// visages y changent de personne, un par un, comme dans la visionneuse.
     pub(super) fn is_rather(&mut self, media: &[crate::domain::MediaId], name: &str, cx: &mut Context<Self>) {
         let Some(person) = self.filtered_person().map(|person| person.id) else { return };
-        let moved = self.catalog.person_faces_on(person, media).and_then(|faces| {
-            for face in &faces {
-                self.catalog.name_face(*face, name)?;
-            }
-            Ok(faces.len())
-        });
-        match moved {
-            Err(err) => self.report("La correction", &err),
-            Ok(count) => {
-                let following = if self.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
-                let given = if count > 1 { "rendus" } else { "rendu" };
-                self.notice = Some(format!("{} {given} à {name}.{following}", super::words::count(count, "visage")));
-            }
-        }
-        // Ces photos quittent la grille filtrée : leurs coches partent avec elles.
-        for id in media {
-            self.picks.picked.remove(id);
-        }
+        // Ces photos quittent tout de suite la grille filtrée, leurs coches
+        // avec elles ; l'écriture attend son tour derrière l'indexation.
+        let gone: std::collections::HashSet<crate::domain::MediaId> = media.iter().copied().collect();
+        self.picks.picked.retain(|id| !gone.contains(id));
+        self.ids.retain(|id| !gone.contains(id));
         if let Some(results) = &mut self.search.results {
-            results.retain(|id| !media.contains(id));
+            results.retain(|id| !gone.contains(id));
         }
-        self.reload(cx);
+        let (library, media, name) = (self.library.clone(), media.to_vec(), name.to_string());
+        let said = name.clone();
+        Self::background(cx, move || library.rename_faces(person, &media, &name), move |this, moved, cx| {
+            match moved {
+                Err(err) => this.report("La correction", &err),
+                Ok(count) => {
+                    this.face_corrected();
+                    let following = if this.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
+                    let given = if count > 1 { "rendus" } else { "rendu" };
+                    this.notice = Some(format!("{} {given} à {said}.{following}", super::words::count(count, "visage")));
+                }
+            }
+            this.reload(cx);
+        });
+        cx.notify();
     }
 
     /// Rappel du geste, quand la grille est filtrée sur une personne.
@@ -467,6 +491,7 @@ impl Gallery {
                         .track_scroll(&self.people.scroll)
                         .children(chips),
                 )
+                .child(self.typing_from_strip(cx).listen(&self.people.focus))
                 .child(super::scroll::bar(&self.people.scroll, gpui::Axis::Horizontal)),
         )
     }
@@ -486,7 +511,7 @@ impl Gallery {
             bar.child("Nom :")
                 .child(
                     self.people.name
-                        .render("name", "Qui est-ce ?", window)
+                        .render("name", "Qui est-ce ?", window, typing(cx, |this| Some(&mut this.people.name)))
                         .on_key_down(cx.listener(Self::on_name_key)),
                 )
                 .child(
@@ -521,14 +546,10 @@ impl Gallery {
                     }
                     None => portrait.bg(rgb(0x2a2a2a)),
                 };
-                let label = match &person.name {
-                    Some(name) => format!("Fusionner avec {name} ({})", super::words::count(person.face_count, "photo")),
-                    None => format!("Fusionner avec cette personne ({})", super::words::count(person.face_count, "photo")),
-                };
+                let photos = super::words::count(person.face_count, "photo");
                 let lookalike = div()
                     .id(("lookalike", id as usize))
                     .flex()
-                    .flex_shrink_0()
                     .items_center()
                     .gap_1()
                     .p_1()
@@ -540,13 +561,26 @@ impl Gallery {
                         this.hover_portrait(cover, *hovered, cx);
                     }))
                     .child(portrait)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x909090))
-                            .child(format!("{} photos", person.face_count)),
-                    );
-                super::icons::reachable(lookalike, label)
+                    .child(div().text_xs().text_color(rgb(0x909090)).child(photos.clone()));
+                let refuse = div()
+                    .id(("lookalike-refuse", id as usize))
+                    .size(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xc0c0c0))
+                    .hover(|style| style.bg(rgb(0x8f2f2f)).text_color(rgb(0xffffff)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.refuse_lookalike(id, cx)))
+                    .child("✕");
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(reachable(lookalike, format!("Même personne : fusionner ({photos})")))
+                    .child(reachable(refuse, format!("Ce n'est pas la même personne ({photos})")))
             })
             .collect();
         if chips.is_empty() {
@@ -559,7 +593,7 @@ impl Gallery {
                 .gap_2()
                 .px_2()
                 .pb_2()
-                .child("Même personne ? Cliquez pour fusionner :")
+                .child("Même personne ? Cliquez le portrait pour fusionner, ✕ pour refuser :")
                 .child(div().id("lookalikes").flex().gap_1().overflow_x_scroll().children(chips)),
         )
     }

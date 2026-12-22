@@ -116,3 +116,13 @@ Deux voies, toutes deux en place.
 
 - **Stylisation rapide** (ONNX, 6 à 9 Mo par style, 0,4 à 1,4 s) : DCT-Net 3D, manga et illustration (Apache-2.0), face paint (MIT), croquis Informative Drawings (MIT). Le 3D est le seul vraiment convaincant. Écartés pour licence non commerciale : AnimeGAN v2 et v3, White-box Cartoonization, VToonify. Réserves de provenance : les ONNX de DCT-Net viennent d'un tiers non documenté ; les données d'entraînement de face paint ne sont pas publiées.
 - **Figurine par FLUX.2 klein 4B** (Apache-2.0, 5,1 Go en Q4) : modification d'image à partir du portrait et d'une consigne, 4 passes. Mesuré sur M2 Pro 32 Go : 70 à 77 s par figurine en 768 × 1024, 4,3 Go de mémoire. Moteur stable-diffusion.cpp (étiquette master-1239-786ac39), compilé sans chiffrement réseau et lancé sans accès réseau. Le modèle 9B, meilleur pour la ressemblance, est non commercial.
+
+## Souvenirs d'une personne (22 décembre 2026)
+
+Best-of, grimaces, portrait au fil des ans, calendrier et mosaïque partent de la même note de portrait (`src/domain/portraits.rs`). Aucun modèle nouveau.
+
+- **Netteté, filtre éliminatoire.** La netteté du portrait aligné (112 points) doit atteindre 180. Mesuré sur 239 visages : en dessous de 100 les portraits sont flous, entre 100 et 170 beaucoup sont mous, au-dessus de 180 ils sont nets. Le seuil écarte aussi quelques petits visages nets.
+- **Expression par SigLIP 2**, lue sur le portrait aligné : l'avance d'une phrase sur son contraire (sourire contre neutre, grimace contre neutre, yeux fermés contre ouverts, face contre profil). Les écarts vont de −0,07 à +0,03. Vérifié à l'œil : les grands sourires sortent en tête, les yeux baissés dépassent +0,025 en « yeux fermés » (seuil 0,01), langue tirée et grimace franche vont de +0,017 à +0,034 en « grimace » (seuil 0,015) quand les visages ordinaires restent négatifs. Une grimace dents serrées (+0,009) passe sous le seuil.
+- **Durée** : 0,15 s par portrait en version de mise au point, une seule fois ; l'expression est gardée dans `face_expressions`.
+- **Réglage** : `photodex --portraits <prénom> [grimaces]` affiche la sélection et ce qui a fait chaque note ; `photodex --keepsake <years|calendar|mosaic|send> <prénom> <dossier>` fabrique un souvenir sans fenêtre.
+- **Portrait au fil des ans** : page HTML autonome plutôt que vidéo, l'application n'embarquant aucun encodeur vidéo. Les portraits sont redressés sur les yeux à partir de la photo d'origine.

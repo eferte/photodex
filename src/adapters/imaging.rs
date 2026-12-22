@@ -206,15 +206,15 @@ impl ImageFiles for LocalImages {
             .context("dimensions incohérentes")?;
         let mut png = std::io::Cursor::new(Vec::new());
         rgba.write_to(&mut png, image::ImageFormat::Png)?;
-        // `create_new` : on n'écrase jamais un fichier existant.
-        let mut file = std::fs::File::create_new(path)
-            .with_context(|| format!("création de {}", path.display()))?;
-        let written = std::io::Write::write_all(&mut file, png.get_ref());
-        if written.is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-        }
-        Ok(written?)
+        write_new(path, png.get_ref())
+    }
+
+    fn save_years(&self, title: &str, portraits: &[(Picture, String)], path: &Path) -> Result<()> {
+        super::years_page::save(title, portraits, path)
+    }
+
+    fn save_calendar(&self, year: u16, photos: &[Option<Picture>], path: &Path) -> Result<()> {
+        super::calendar_pdf::save(year, photos, path)
     }
 
     fn save_parallax(
@@ -227,25 +227,36 @@ impl ImageFiles for LocalImages {
         super::parallax_page::save(picture, depth, title, path)
     }
 
-    fn save_jpeg(&self, picture: &Picture, path: &Path) -> Result<()> {
-        let rgba = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone());
-        ensure!(rgba.is_some(), "dimensions incohérentes");
-        let rgb = DynamicImage::ImageRgba8(rgba.unwrap()).into_rgb8();
-        // `create_new` : on n'écrase jamais un fichier existant.
-        let file = std::fs::File::create_new(path)
-            .with_context(|| format!("création de {}", path.display()))?;
-        let mut writer = std::io::BufWriter::new(file);
-        let written = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92)
-            .encode_image(&rgb)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| Ok(std::io::Write::flush(&mut writer)?));
-        // Disque plein, par exemple : pas de copie tronquée laissée derrière.
-        if written.is_err() {
-            drop(writer);
-            let _ = std::fs::remove_file(path);
-        }
-        written
+    fn decode(&self, bytes: &[u8]) -> Result<Picture> {
+        let rgba = image::load_from_memory(bytes).context("image illisible")?.into_rgba8();
+        Ok(Picture { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
     }
+
+    fn save_jpeg(&self, picture: &Picture, path: &Path) -> Result<()> {
+        write_new(path, &jpeg(picture, 92)?)
+    }
+}
+
+/// `picture` encodée en JPEG, à la qualité `quality` sur 100.
+pub(super) fn jpeg(picture: &Picture, quality: u8) -> Result<Vec<u8>> {
+    let rgba = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone());
+    ensure!(rgba.is_some(), "dimensions incohérentes");
+    let rgb = DynamicImage::ImageRgba8(rgba.unwrap()).into_rgb8();
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&rgb)?;
+    Ok(bytes)
+}
+
+/// Écrit `bytes` dans un nouveau fichier : un fichier existant reste intact,
+/// et une écriture interrompue (disque plein) ne laisse aucun fichier tronqué.
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::create_new(path).with_context(|| format!("création de {}", path.display()))?;
+    let written = std::io::Write::write_all(&mut file, bytes);
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(written?)
 }
 
 #[cfg(test)]
