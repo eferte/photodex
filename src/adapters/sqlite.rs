@@ -1,7 +1,8 @@
+mod covers;
 mod keepsakes;
 mod portraits;
 
-use crate::domain::faces::{BLURRY, KnownFace, Placed, Review, Rival, overlap};
+use crate::domain::faces::{BLURRY, Candidate, KnownFace, Placed, Review, Rival, overlap};
 use crate::domain::portraits::{Expression, Portrait};
 use crate::domain::ports::Catalog;
 use crate::domain::{
@@ -178,6 +179,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("persons", "birth")? {
         tx.execute_batch("ALTER TABLE persons ADD COLUMN birth TEXT")?;
     }
+    // Vignette choisie pour la personne, et son nombre de visages ce jour-là.
+    if !has("persons", "cover")? {
+        tx.execute_batch("ALTER TABLE persons ADD COLUMN cover INTEGER; ALTER TABLE persons ADD COLUMN covered INTEGER NOT NULL DEFAULT 0")?;
+    }
     // Album vivant : la recherche dont il montre les résultats.
     if !has("albums", "query")? {
         tx.execute_batch("ALTER TABLE albums ADD COLUMN query TEXT")?;
@@ -338,11 +343,12 @@ fn kind_from_sql(kind: i64) -> MediaKind {
 impl SqliteCatalog {
     /// Personnes à montrer. Parmi les inconnus, on cache le bruit : les groupes
     /// de moins de `min_faces` visages et ceux dont la plupart des visages
-    /// sont très flous. Le portrait montré est le plus net (`f.id` vient de
-    /// la ligne du `max`). `limit` négatif : sans limite.
+    /// sont très flous. Le portrait montré est la vignette choisie, tant
+    /// qu'elle est à la personne ; à défaut le plus net (`f.id` vient de la
+    /// ligne du `max`). `limit` négatif : sans limite.
     fn listed_people(&self, trashed: bool, min_faces: i64, limit: i64) -> Result<Vec<Person>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.name, count(*), f.id, max(f.sharpness)
+            "SELECT p.id, p.name, count(*), coalesce(max(CASE WHEN f.id = p.cover THEN f.id END), f.id), max(f.sharpness)
              FROM persons p
              JOIN faces f ON f.person_id = p.id
              JOIN media m ON m.id = f.media_id AND m.missing = 0
@@ -893,6 +899,18 @@ impl Catalog for SqliteCatalog {
 
     fn record_expressions(&mut self, read: &[(FaceId, Expression)]) -> Result<()> {
         Ok(portraits::record_expressions(&mut self.conn, read)?)
+    }
+
+    fn stale_covers(&self) -> Result<Vec<PersonId>> {
+        Ok(covers::stale(&self.conn)?)
+    }
+
+    fn cover_candidates(&self, person: PersonId) -> Result<Vec<Candidate>> {
+        Ok(covers::candidates(&self.conn, person)?)
+    }
+
+    fn set_cover(&mut self, person: PersonId, face: FaceId) -> Result<()> {
+        Ok(covers::set(&self.conn, person, face)?)
     }
 
     fn birth(&self, person: PersonId) -> Result<Option<String>> {
@@ -1486,6 +1504,25 @@ mod tests {
         let seen = Expression { smile: 0.05, grimace: -0.01, blink: -0.02, gaze: 0.03 };
         catalog.record_expressions(&[(portraits[0].face, seen)]).unwrap();
         assert_eq!(catalog.portraits(paulette).unwrap()[0].expression, Some(seen));
+    }
+
+    #[test]
+    fn a_chosen_cover_shows_until_it_leaves_or_the_person_grows() {
+        let (mut catalog, paulette, other) = catalog();
+        catalog.merge_persons(other, paulette, false).unwrap();
+        catalog.name_person(paulette, "Paulette").unwrap();
+        let faces: Vec<FaceId> = catalog.cover_candidates(paulette).unwrap().iter().map(|candidate| candidate.face).collect();
+        catalog.conn.execute("UPDATE faces SET sharpness = 500 WHERE id = ?1", [faces[0]]).unwrap();
+        let cover = |catalog: &SqliteCatalog| catalog.people(false).unwrap()[0].cover;
+        // Sans choix, le plus net ; puis la vignette choisie.
+        assert_eq!((cover(&catalog), catalog.stale_covers().unwrap()), (faces[0], vec![paulette]));
+        catalog.set_cover(paulette, faces[1]).unwrap();
+        assert_eq!((cover(&catalog), catalog.stale_covers().unwrap()), (faces[1], vec![]));
+        // La vignette part chez quelqu'un d'autre : retour au plus net, choix à refaire.
+        let stranger = catalog.create_person().unwrap();
+        catalog.assign_faces(&[(faces[1], stranger)]).unwrap();
+        assert_eq!(cover(&catalog), faces[0]);
+        assert!(catalog.stale_covers().unwrap().contains(&paulette));
     }
 
     #[test]

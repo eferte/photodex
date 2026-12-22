@@ -23,6 +23,29 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// Visage d'une personne, candidat à la représenter.
+pub struct Candidate {
+    pub face: FaceId,
+    pub embedding: Vec<f32>,
+    pub sharpness: f32,
+}
+
+/// Visage qui représente le mieux une personne : parmi ses visages nets, le
+/// plus proche de son visage moyen. Un profil, un visage masqué ou des
+/// lunettes de soleil s'en écartent ; mesuré sur de vraies photos, les plus
+/// proches sont de face ou de trois quarts. Sans visage net, les lisibles
+/// sont pris, puis tous.
+pub fn cover(candidates: &[Candidate]) -> Option<FaceId> {
+    let mut mean = vec![0.0; candidates.first()?.embedding.len()];
+    for candidate in candidates {
+        mean.iter_mut().zip(&candidate.embedding).for_each(|(sum, value)| *sum += value);
+    }
+    [super::portraits::SHARP, BLURRY, f32::MIN].into_iter().find_map(|floor| {
+        let clear = candidates.iter().filter(|candidate| candidate.sharpness >= floor);
+        clear.max_by(|a, b| similarity(&a.embedding, &mean).total_cmp(&similarity(&b.embedding, &mean))).map(|best| best.face)
+    })
+}
+
 /// Intersection sur union de deux cadres `[x, y, largeur, hauteur]`.
 pub fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
@@ -414,6 +437,18 @@ mod tests {
         let gradient: Vec<u8> = (0..64).map(|i| (i % 8 * 30) as u8).collect();
         assert!(sharpness(&board, 8) > 1000.0);
         assert!(sharpness(&gradient, 8) < 1.0);
+    }
+
+    #[test]
+    fn the_cover_is_the_clear_face_closest_to_the_average_one() {
+        let face = |face, embedding: [f32; 2], sharpness| Candidate { face, embedding: embedding.to_vec(), sharpness };
+        // Deux visages de face, un profil très net, un visage de face flou.
+        let (front, other, profile, soft) = (face(1, [1.0, 0.0], 400.0), face(2, [0.96, 0.28], 500.0), face(3, [0.0, 1.0], 900.0), face(4, [0.99, 0.1], 30.0));
+        assert_eq!(cover(&[front, profile, other, soft]), Some(2));
+        // Sans visage net, le plus proche du visage moyen parmi les lisibles.
+        let dim = [face(1, [0.0, 1.0], 100.0), face(2, [1.0, 0.0], 40.0), face(3, [0.96, 0.28], 30.0), face(4, [0.98, 0.2], 3.0)];
+        assert_eq!(cover(&dim), Some(3));
+        assert_eq!(cover(&[]), None);
     }
 
     #[test]

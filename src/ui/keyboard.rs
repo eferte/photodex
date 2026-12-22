@@ -84,6 +84,10 @@ impl Gallery {
                 self.ask_trash(window, cx);
                 return cx.stop_propagation();
             }
+            "escape" if self.keepsakes.previewing() => {
+                self.close_preview(cx);
+                return cx.stop_propagation();
+            }
             "escape" if !self.picks.picked.is_empty() => {
                 self.clear_picks(cx);
                 return cx.stop_propagation();

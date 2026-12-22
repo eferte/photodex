@@ -1,7 +1,7 @@
 //! Visages et personnes : nommer, corriger, regrouper, réexaminer.
 
 use super::{FaceReport, Library, Reviewed};
-use crate::domain::faces::Groups;
+use crate::domain::faces::{self, Groups};
 use crate::domain::ports::Catalog;
 use crate::domain::{MediaId, PersonId};
 use anyhow::{Context as _, Result};
@@ -72,7 +72,7 @@ impl Library {
         if self.merge_due.swap(false, Relaxed) {
             merge_lookalikes(catalog)?;
         }
-        Ok(())
+        choose_covers(catalog)
     }
 
     /// Prénoms à proposer pour un visage : toutes les personnes nommées, de
@@ -183,6 +183,16 @@ pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
         assignments.push((id, person));
     }
     catalog.assign_faces(&assignments)
+}
+
+/// Choisit la vignette des personnes qui en attendent une.
+pub(super) fn choose_covers(catalog: &mut dyn Catalog) -> Result<()> {
+    for person in catalog.stale_covers()? {
+        if let Some(face) = faces::cover(&catalog.cover_candidates(person)?) {
+            catalog.set_cover(person, face)?;
+        }
+    }
+    Ok(())
 }
 
 /// Personnes à ne jamais fondre dans une autre, voir [`Catalog::protected_people`].

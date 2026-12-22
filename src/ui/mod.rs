@@ -688,6 +688,7 @@ impl Render for Gallery {
                     .child(scroll::bar(&grid_scroll, gpui::Axis::Vertical))
                     .children(self.render_empty(cx))
                     .children(self.render_searching())
+                    .children(self.render_preview(cx))
                     .children(self.render_making()),
             ).children(self.render_timeline(cx).map(|months| scroll::barred(months, &self.timeline.months_scroll))))
             .children(self.render_enlarged(window))

@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 
 /// Netteté du portrait recadré en dessous de laquelle il est écarté de toute
 /// sélection. Plus exigeant que [`super::faces::BLURRY`], qui ne retient que
-/// les portraits illisibles : mesuré sur de vraies photos, des portraits
-/// flous ou mous se rencontrent jusque vers 170.
-pub const SHARP: f32 = 180.0;
+/// les portraits illisibles : mesuré sur de vraies photos, les portraits
+/// sont mous jusque vers 260 et inégaux jusque vers 350.
+pub const SHARP: f32 = 350.0;
 /// Deux portraits pris à moins de ce nombre de secondes l'un de l'autre sont
 /// du même moment : un seul est retenu.
 const MOMENT_GAP: i64 = 10 * 60;
@@ -85,23 +85,27 @@ impl Portrait {
         self.sharpness >= SHARP
     }
 
-    /// Note du portrait pour `mood` ; `None` s'il est à écarter (flou, yeux
-    /// fermés, ou sans grimace quand on en cherche).
-    pub fn grade(&self, mood: Mood) -> Option<f32> {
-        if !self.is_sharp() {
-            return None;
-        }
+    /// Ce que le portrait vaut avant toute lecture : sa netteté et sa taille.
+    fn looks(&self) -> f32 {
         // Netteté : de 0 au seuil à 1 pour un portrait quatre fois plus net.
         let sharp = ((self.sharpness / SHARP).ln() / 4f32.ln()).clamp(0.0, 1.0);
         // Taille : 1 dès que le visage occupe le tiers de la hauteur.
         let size = (self.bounds[3] * 3.0).clamp(0.0, 1.0);
-        match (mood, self.expression) {
-            (Mood::Smiles, None) => Some(0.4 * sharp + 0.3 * size),
-            (Mood::Smiles, Some(seen)) if seen.blink < BLINKING => {
-                Some(0.4 * sharp + 0.3 * size + EXPRESSION_WEIGHT * (seen.smile + 0.5 * seen.gaze - seen.grimace.max(0.0)))
+        0.4 * sharp + 0.3 * size
+    }
+
+    /// Note du portrait pour `mood` ; `None` s'il est à écarter (flou, pas
+    /// encore lu, yeux fermés, ou sans grimace quand on en cherche).
+    pub fn grade(&self, mood: Mood) -> Option<f32> {
+        if !self.is_sharp() {
+            return None;
+        }
+        match (mood, self.expression?) {
+            (Mood::Smiles, seen) if seen.blink < BLINKING => {
+                Some(self.looks() + EXPRESSION_WEIGHT * (seen.smile + 0.5 * seen.gaze - seen.grimace.max(0.0)))
             }
-            (Mood::Grimaces, Some(seen)) if seen.grimace >= GRIMACING => {
-                Some(0.2 * sharp + 0.15 * size + EXPRESSION_WEIGHT * (seen.grimace - seen.smile.max(0.0) * 0.5))
+            (Mood::Grimaces, seen) if seen.grimace >= GRIMACING => {
+                Some(0.5 * self.looks() + EXPRESSION_WEIGHT * (seen.grimace - seen.smile.max(0.0) * 0.5))
             }
             _ => None,
         }
@@ -185,27 +189,56 @@ pub fn best(portraits: &[Portrait], mood: Mood, count: usize) -> Vec<&Portrait> 
     chosen.into_iter().map(|(_, portrait)| portrait).collect()
 }
 
-/// Un beau portrait par mois, du plus ancien au plus récent, pour voir la
-/// personne changer. Au-delà de `max` portraits, les mois sont regroupés.
-pub fn along_the_years(portraits: &[Portrait], max: usize) -> Vec<&Portrait> {
-    let monthly = best_by(portraits, Mood::Smiles, |_, portrait| portrait.month_rank());
-    let (Some(first), Some(last)) = (monthly.keys().next(), monthly.keys().next_back()) else { return Vec::new() };
+/// Les beaux portraits de chaque mois, du plus ancien au plus récent, pour
+/// voir la personne changer : dans chaque mois le meilleur d'abord, un seul
+/// par moment. Au-delà de `max` mois, les mois sont regroupés.
+pub fn along_the_years(portraits: &[Portrait], max: usize) -> Vec<Vec<&Portrait>> {
+    let moments = moments(portraits);
+    let by_moment = best_by(portraits, Mood::Smiles, |at, portrait| Some((portrait.month_rank()?, moments[at])));
+    let (Some((first, _)), Some((last, _))) = (by_moment.keys().next(), by_moment.keys().next_back()) else { return Vec::new() };
     let step = (last - first + 1).div_ceil(max.max(1)).max(1);
-    let mut kept: BTreeMap<usize, (f32, &Portrait)> = BTreeMap::new();
-    for (month, (grade, portrait)) in &monthly {
-        let slot = (month - first) / step;
-        if kept.get(&slot).is_none_or(|(best, _)| grade > best) {
-            kept.insert(slot, (*grade, portrait));
-        }
+    let mut periods: BTreeMap<usize, Vec<(f32, &Portrait)>> = BTreeMap::new();
+    for ((month, _), graded) in &by_moment {
+        periods.entry((month - first) / step).or_default().push(*graded);
     }
-    kept.into_values().map(|(_, portrait)| portrait).collect()
+    let mut ranked = Vec::with_capacity(periods.len());
+    for mut period in periods.into_values() {
+        period.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.push(period.into_iter().map(|(_, portrait)| portrait).collect());
+    }
+    ranked
 }
 
-/// Le plus beau portrait de chaque mois de l'année, toutes années confondues :
-/// janvier en tête, `None` pour un mois sans portrait.
-pub fn month_by_month(portraits: &[Portrait]) -> [Option<&Portrait>; 12] {
-    let best = best_by(portraits, Mood::Smiles, |_, portrait| portrait.month());
-    std::array::from_fn(|index| best.get(&(index + 1)).map(|(_, portrait)| *portrait))
+/// Les portraits possibles de chaque mois de l'année, janvier en tête,
+/// `choices` au plus : d'abord les beaux portraits pris ce mois-là, toutes
+/// années confondues, le meilleur d'abord, un seul par moment ; puis les plus
+/// beaux des autres mois. Un mois sans portrait commence par un portrait
+/// qu'aucun autre mois ne montre ; quand il n'en reste plus, les plus beaux
+/// reviennent à tour de rôle.
+pub fn month_by_month(portraits: &[Portrait], choices: usize) -> [Vec<&Portrait>; 12] {
+    let moments = moments(portraits);
+    let by_moment = best_by(portraits, Mood::Smiles, |at, portrait| Some((portrait.month()?, moments[at])));
+    let mut pool: Vec<(f32, usize, &Portrait)> = by_moment.iter().map(|((month, _), (grade, portrait))| (*grade, *month, *portrait)).collect();
+    pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let own = |month: usize| pool.iter().filter(move |(_, taken, _)| *taken == month).map(|(.., portrait)| *portrait);
+    let mut shown: Vec<MediaId> = (1..=12).filter_map(|month| own(month).next()).map(|portrait| portrait.media).collect();
+    let mut repeated = 0;
+    std::array::from_fn(|index| {
+        let mut month: Vec<&Portrait> = own(index + 1).collect();
+        if month.is_empty() && !pool.is_empty() {
+            let fresh = pool.iter().position(|(.., portrait)| !shown.contains(&portrait.media));
+            let first = fresh.unwrap_or_else(|| {
+                repeated += 1;
+                (repeated - 1) % pool.len()
+            });
+            shown.push(pool[first].2.media);
+            month.push(pool[first].2);
+        }
+        let others: Vec<&Portrait> = pool.iter().map(|(.., portrait)| *portrait).filter(|portrait| !month.iter().any(|kept| kept.face == portrait.face)).collect();
+        month.extend(others);
+        month.truncate(choices);
+        month
+    })
 }
 
 #[cfg(test)]
@@ -239,9 +272,9 @@ mod tests {
 
     #[test]
     fn closed_eyes_are_set_aside_and_a_smile_beats_a_neutral_face() {
-        let smiling = portrait(1, "2024-05-01 10:00:00", 200.0, 0.06);
-        let neutral = portrait(2, "2024-05-02 10:00:00", 200.0, 0.0);
-        let mut blinking = portrait(3, "2024-05-03 10:00:00", 200.0, 0.06);
+        let smiling = portrait(1, "2024-05-01 10:00:00", 400.0, 0.06);
+        let neutral = portrait(2, "2024-05-02 10:00:00", 400.0, 0.0);
+        let mut blinking = portrait(3, "2024-05-03 10:00:00", 400.0, 0.06);
         blinking.expression = Some(Expression { smile: 0.06, grimace: -0.02, blink: 0.03, gaze: 0.02 });
         assert_eq!(blinking.grade(Mood::Smiles), None);
         assert_eq!(faces(best(&[neutral, blinking, smiling], Mood::Smiles, 10)), [1, 2]);
@@ -249,29 +282,29 @@ mod tests {
 
     #[test]
     fn grimaces_are_a_selection_of_their_own() {
-        let smiling = portrait(1, "2024-05-01 10:00:00", 200.0, 0.06);
-        let mut grimacing = portrait(2, "2024-05-02 10:00:00", 200.0, 0.0);
+        let smiling = portrait(1, "2024-05-01 10:00:00", 400.0, 0.06);
+        let mut grimacing = portrait(2, "2024-05-02 10:00:00", 400.0, 0.0);
         grimacing.expression = Some(Expression { smile: 0.0, grimace: 0.05, blink: -0.03, gaze: 0.0 });
-        let mut unread = portrait(3, "2024-05-03 10:00:00", 200.0, 0.0);
+        let mut unread = portrait(3, "2024-05-03 10:00:00", 400.0, 0.0);
         unread.expression = None;
         let all = [smiling, grimacing, unread];
         assert_eq!(faces(best(&all, Mood::Grimaces, 10)), [2]);
-        // Parmi les beaux portraits, celui qui n'est pas encore lu compte sur sa
-        // seule netteté, et la grimace passe en dernier.
-        assert_eq!(faces(best(&all, Mood::Smiles, 10)), [1, 3, 2]);
+        // Parmi les beaux portraits, la grimace passe en dernier ; le portrait
+        // pas encore lu attend sa lecture.
+        assert_eq!(faces(best(&all, Mood::Smiles, 10)), [1, 2]);
     }
 
     #[test]
     fn the_best_of_keeps_one_portrait_a_moment_and_some_of_every_year() {
         let all = [
             // Pris coup sur coup : seul le plus souriant reste. Celui du soir est un autre moment.
-            portrait(1, "2022-07-14 10:00:00", 200.0, 0.02),
-            portrait(2, "2022-07-14 10:00:05", 200.0, 0.08),
-            portrait(7, "2022-07-14 18:00:00", 200.0, 0.03),
-            portrait(3, "2023-01-01 10:00:00", 200.0, 0.01),
-            portrait(4, "2024-03-01 10:00:00", 200.0, 0.07),
-            portrait(5, "2024-03-02 10:00:00", 200.0, 0.06),
-            portrait(6, "2024-03-03 10:00:00", 200.0, 0.05),
+            portrait(1, "2022-07-14 10:00:00", 400.0, 0.02),
+            portrait(2, "2022-07-14 10:00:05", 400.0, 0.08),
+            portrait(7, "2022-07-14 18:00:00", 400.0, 0.03),
+            portrait(3, "2023-01-01 10:00:00", 400.0, 0.01),
+            portrait(4, "2024-03-01 10:00:00", 400.0, 0.07),
+            portrait(5, "2024-03-02 10:00:00", 400.0, 0.06),
+            portrait(6, "2024-03-03 10:00:00", 400.0, 0.05),
         ];
         // Trois places : une par année, même si 2024 a trois portraits mieux notés que 2023.
         assert_eq!(faces(best(&all, Mood::Smiles, 3)), [2, 4, 3]);
@@ -282,27 +315,31 @@ mod tests {
     #[test]
     fn along_the_years_there_is_one_portrait_a_month_in_order() {
         let all = [
-            portrait(1, "2024-03-10 10:00:00", 200.0, 0.01),
-            portrait(2, "2024-03-20 10:00:00", 200.0, 0.05),
-            portrait(3, "2023-12-25 10:00:00", 200.0, 0.02),
-            portrait(4, "2024-06-01 10:00:00", 200.0, 0.02),
+            portrait(1, "2024-03-10 10:00:00", 400.0, 0.01),
+            portrait(2, "2024-03-20 10:00:00", 400.0, 0.05),
+            portrait(3, "2023-12-25 10:00:00", 400.0, 0.02),
+            portrait(4, "2024-06-01 10:00:00", 400.0, 0.02),
         ];
-        assert_eq!(faces(along_the_years(&all, 100)), [3, 2, 4]);
-        // De décembre à juin en deux portraits au plus : les mois vont par quatre.
-        assert_eq!(faces(along_the_years(&all, 2)), [2, 4]);
+        let periods = |max| along_the_years(&all, max).into_iter().map(faces).collect::<Vec<_>>();
+        // Mars a deux portraits : le plus souriant d'abord, l'autre en réserve.
+        assert_eq!(periods(100), [vec![3], vec![2, 1], vec![4]]);
+        // De décembre à juin en deux périodes au plus : les mois vont par quatre.
+        assert_eq!(periods(2), [vec![2, 3, 1], vec![4]]);
         assert!(along_the_years(&[], 10).is_empty());
     }
 
     #[test]
     fn each_month_of_the_year_gets_its_best_portrait_whatever_the_year() {
         let all = [
-            portrait(1, "2021-12-25 10:00:00", 200.0, 0.01),
-            portrait(2, "2023-12-24 10:00:00", 200.0, 0.06),
-            portrait(3, "2022-01-01 10:00:00", 200.0, 0.02),
+            portrait(1, "2021-12-25 10:00:00", 400.0, 0.01),
+            portrait(2, "2023-12-24 10:00:00", 400.0, 0.06),
+            portrait(3, "2022-01-01 10:00:00", 400.0, 0.02),
         ];
-        let months = month_by_month(&all);
-        assert_eq!(months[0].map(|portrait| portrait.face), Some(3));
-        assert_eq!(months[11].map(|portrait| portrait.face), Some(2));
-        assert!(months[1..11].iter().all(Option::is_none));
+        let months = month_by_month(&all, 2).map(faces);
+        // Les portraits du mois d'abord, le meilleur en tête ; puis le plus beau des autres mois.
+        assert_eq!((&months[0], &months[11]), (&vec![3, 2], &vec![2, 1]));
+        // Février, sans portrait, prend celui qu'aucun mois ne montre ; ensuite ils reviennent à tour de rôle.
+        assert_eq!(months[1..5], [vec![1, 2], vec![2, 3], vec![3, 2], vec![1, 2]]);
+        assert!(month_by_month(&[], 2).iter().all(Vec::is_empty));
     }
 }

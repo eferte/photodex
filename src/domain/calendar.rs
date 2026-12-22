@@ -1,6 +1,13 @@
 //! Calendrier d'une année : la grille de chaque mois, semaines du lundi au dimanche.
 
+use super::Picture;
 use super::tidy::seconds;
+
+/// Largeur sur hauteur des photos du calendrier : toutes au même format.
+pub const PHOTO_RATIO: f32 = 4.0 / 3.0;
+/// Hauteur du cadre où tombe le centre du visage, depuis le haut : un peu
+/// au-dessus du milieu, pour garder le buste.
+const FACE_HEIGHT: f32 = 0.4;
 
 pub const MONTHS: [&str; 12] = [
     "Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre",
@@ -29,9 +36,49 @@ pub fn weeks(year: u16, month: u8) -> Vec<[Option<u8>; 7]> {
         .collect()
 }
 
+/// `picture` recadrée au format du calendrier : le plus grand cadre qui tient
+/// dans la photo, placé pour garder le visage `face` (`[x, y, largeur,
+/// hauteur]` en fractions de la photo).
+pub fn photo(picture: &Picture, face: [f32; 4]) -> Picture {
+    let (full_width, full_height) = (picture.width as f32, picture.height as f32);
+    let width = full_width.min(full_height * PHOTO_RATIO).floor().max(1.0);
+    let height = (width / PHOTO_RATIO).floor().clamp(1.0, full_height);
+    let centre = ((face[0] + face[2] / 2.0) * full_width, (face[1] + face[3] / 2.0) * full_height);
+    let left = (centre.0 - width / 2.0).clamp(0.0, full_width - width) as usize;
+    let top = (centre.1 - height * FACE_HEIGHT).clamp(0.0, full_height - height) as usize;
+    let (width, height) = (width as usize, height as usize);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in top..top + height {
+        let start = (row * picture.width as usize + left) * 4;
+        rgba.extend_from_slice(&picture.rgba[start..start + width * 4]);
+    }
+    Picture { width: width as u32, height: height as u32, rgba }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_photo_takes_the_same_shape_and_keeps_the_face() {
+        // Chaque point porte sa colonne et sa ligne, pour savoir d'où vient le cadre.
+        let picture = |width: u32, height: u32| Picture {
+            width,
+            height,
+            rgba: (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, y as u8, 0, 255])).collect(),
+        };
+        // Photo debout, visage en haut : toute la largeur, le visage à 40 % du cadre.
+        let upright = photo(&picture(60, 90), [0.4, 0.3, 0.2, 0.1]);
+        assert_eq!((upright.width, upright.height), (60, 45));
+        assert_eq!((upright.rgba[0], upright.rgba[1]), (0, 13));
+        // Photo large, visage au bord droit : le cadre reste dans la photo.
+        let wide = photo(&picture(200, 90), [0.9, 0.4, 0.1, 0.2]);
+        assert_eq!((wide.width, wide.height), (120, 90));
+        assert_eq!((wide.rgba[0], wide.rgba[1]), (80, 0));
+        // Déjà au format : rien ne change.
+        let same = photo(&picture(40, 30), [0.0, 0.0, 0.1, 0.1]);
+        assert_eq!((same.width, same.height, same.rgba.len()), (40, 30, 40 * 30 * 4));
+    }
 
     #[test]
     fn a_month_is_laid_out_in_weeks_from_monday() {

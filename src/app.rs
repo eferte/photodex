@@ -1,10 +1,11 @@
 //! Cas d'usage de la bibliothèque. Ne dépend que du domaine et de ses ports.
 
 mod keepsakes;
+pub use keepsakes::PortraitChoice;
 mod people;
 mod portraits;
 
-use people::{group_faces, merge_lookalikes};
+use people::{choose_covers, group_faces, merge_lookalikes};
 
 use crate::domain::cutout::{self, Click, Mask};
 use crate::domain::parallax::DepthMap;
@@ -813,6 +814,7 @@ impl Library {
         // Les nouveaux visages des personnes déjà corrigées suivent la même règle.
         catalog.review_corrected()?;
         self.review_waiting(catalog.as_mut())?;
+        choose_covers(catalog.as_mut())?;
         let in_service: Vec<&str> = self.readers.analyzers.iter().map(|analyzer| analyzer.name()).collect();
         catalog.prune(&in_service)
     }
@@ -881,6 +883,7 @@ impl Library {
             // Les personnes apparaissent au fil de l'indexation, pas seulement à la fin.
             if n % GROUP_EVERY == GROUP_EVERY - 1 {
                 group_faces(catalog)?;
+                choose_covers(catalog)?;
             }
             if self.review_due.load(Relaxed) {
                 self.follow_corrections(catalog)?;

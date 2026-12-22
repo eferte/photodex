@@ -1,7 +1,7 @@
 //! Ports : ce dont le cœur a besoin, implémenté par les adaptateurs.
 
 use super::cutout::{Click, Mask};
-use super::faces::{KnownFace, Review};
+use super::faces::{Candidate, KnownFace, Review};
 use super::parallax::DepthMap;
 use super::portraits::{Expression, Portrait};
 use super::{
@@ -122,6 +122,11 @@ pub trait Catalog {
     fn portraits(&self, person: PersonId) -> Result<Vec<Portrait>>;
     /// Retient l'expression lue sur ces visages.
     fn record_expressions(&mut self, read: &[(FaceId, Expression)]) -> Result<()>;
+    /// Personnes dont la vignette est à choisir ou à revoir.
+    fn stale_covers(&self) -> Result<Vec<PersonId>>;
+    fn cover_candidates(&self, person: PersonId) -> Result<Vec<Candidate>>;
+    /// Retient `face` comme vignette de `person`.
+    fn set_cover(&mut self, person: PersonId, face: FaceId) -> Result<()>;
     /// Date de naissance de `person` ('YYYY-MM-DD'), si l'utilisateur l'a donnée.
     fn birth(&self, person: PersonId) -> Result<Option<String>>;
     fn set_birth(&mut self, person: PersonId, birth: Option<&str>) -> Result<()>;

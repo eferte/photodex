@@ -42,7 +42,8 @@ Copy-Item target\release\DirectML.dll $dist
 Copy-Item "$work\build\bin\Release\sd-cli.exe" "$dist\engines"
 
 # Seuls les fichiers de la liste de l'application sont livrés.
-foreach ($file in (& target\release\photodex.exe --shipped-models)) {
+# L'exe est sans console : PowerShell lit sa sortie seulement à travers un tube.
+foreach ($file in (& target\release\photodex.exe --shipped-models | Write-Output)) {
     $source = Join-Path $models $file
     if (Test-Path $source) {
         $target = Join-Path "$dist\models" $file

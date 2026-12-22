@@ -3,7 +3,7 @@
 
 use super::imaging::{jpeg, write_new};
 use crate::domain::Picture;
-use crate::domain::calendar::{DAYS, MONTHS, weeks};
+use crate::domain::calendar::{DAYS, MONTHS, PHOTO_RATIO, weeks};
 use anyhow::Result;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -11,8 +11,9 @@ use std::path::Path;
 /// Page A4 debout, en points (1/72 de pouce).
 const PAGE: (f32, f32) = (595.0, 842.0);
 const MARGIN: f32 = 40.0;
-const PHOTO_HEIGHT: f32 = 400.0;
 const WIDTH: f32 = PAGE.0 - 2.0 * MARGIN;
+/// Une photo au format du calendrier emplit toute la largeur.
+const PHOTO_HEIGHT: f32 = WIDTH / PHOTO_RATIO;
 /// Haut de la grille des jours, sous le titre et les noms des jours.
 const GRID_TOP: f32 = PAGE.1 - MARGIN - PHOTO_HEIGHT - 70.0;
 

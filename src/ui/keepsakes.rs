@@ -5,10 +5,12 @@ use super::Gallery;
 use super::editor::chip;
 use super::scope::{Scope, tag};
 use super::text_input::{KeyOutcome, TextInput, typing};
-use crate::app::Library;
+use super::thumbs::Source;
+use crate::app::{Library, PortraitChoice};
 use crate::domain::portraits::Mood;
-use crate::domain::{MediaId, PersonId, age, format_timestamp};
-use gpui::{Context, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, rgb};
+use crate::domain::calendar::{MONTHS, PHOTO_RATIO};
+use crate::domain::{FaceId, MediaId, PersonId, age, format_timestamp};
+use gpui::{Context, KeyDownEvent, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px, rgb};
 use std::path::{Path, PathBuf};
 
 pub(super) struct Keepsakes {
@@ -19,16 +21,33 @@ pub(super) struct Keepsakes {
     birth: TextInput,
     /// Vrai pendant la saisie de la date de naissance.
     dating: bool,
+    /// Aperçu d'un souvenir, à vérifier avant de le créer.
+    preview: Option<Preview>,
+}
+
+struct Preview {
+    person: PersonId,
+    keepsake: Keepsake,
+    /// Portraits possibles de chaque période ; le premier est celui qu'on
+    /// montre. Un mois du calendrier peut rester sans portrait.
+    periods: Vec<Vec<PortraitChoice>>,
 }
 
 impl Keepsakes {
     pub(super) fn new(cx: &mut Context<Gallery>) -> Self {
-        Self { making: None, born: None, birth: TextInput::new(cx), dating: false }
+        Self { making: None, born: None, birth: TextInput::new(cx), dating: false, preview: None }
+    }
+
+    pub(super) fn previewing(&self) -> bool {
+        self.preview.is_some()
     }
 }
 
+/// Hauteur d'une image de l'aperçu d'un souvenir.
+const PREVIEW_SIDE: f32 = 150.0;
+
 /// Souvenir à enregistrer dans un dossier.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Keepsake {
     Years,
     Calendar(u16),
@@ -39,23 +58,35 @@ enum Keepsake {
 impl Keepsake {
     fn making(self) -> &'static str {
         match self {
-            Keepsake::Years => "Au fil des ans : un portrait par mois, redressé sur les yeux…",
-            Keepsake::Calendar(_) => "Calendrier : choix de la photo de chaque mois…",
+            Keepsake::Years => "Au fil des ans : chaque portrait est redressé sur les yeux…",
+            Keepsake::Calendar(_) => "Calendrier : mise en page des douze mois…",
             Keepsake::Mosaic => "Mosaïque : préparation des tuiles…",
             Keepsake::Send => "Copie des photos, réduites et nommées par leur date…",
         }
     }
 
     /// Fabrique le souvenir dans `folder` ; rend ce qu'il faut en dire, et le fichier à montrer.
-    fn make(self, library: &Library, person: PersonId, ids: &[MediaId], folder: &Path) -> anyhow::Result<(String, PathBuf)> {
+    /// Portraits à faire valider avant de créer le souvenir, et ce qu'on dit
+    /// pendant leur choix ; `None` pour un souvenir sans aperçu.
+    fn choices(self) -> Option<(&'static str, fn(&Library, PersonId) -> anyhow::Result<Vec<Vec<PortraitChoice>>>)> {
+        match self {
+            Keepsake::Years => Some(("Au fil des ans : choix d'un portrait par mois…", Library::years_choices)),
+            Keepsake::Calendar(_) => Some(("Calendrier : choix de la photo de chaque mois…", Library::calendar_choices)),
+            Keepsake::Mosaic | Keepsake::Send => None,
+        }
+    }
+
+    /// `faces` : le portrait validé de chaque période de l'aperçu.
+    fn make(self, library: &Library, person: PersonId, ids: &[MediaId], faces: &[Option<FaceId>], folder: &Path) -> anyhow::Result<(String, PathBuf)> {
         let named = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(match self {
             Keepsake::Years => {
-                let page = library.export_years(person, folder)?;
+                let faces: Vec<FaceId> = faces.iter().flatten().copied().collect();
+                let page = library.export_years(person, &faces, folder)?;
                 (format!("Page enregistrée : {}. Elle s'ouvre dans un navigateur.", named(&page)), page)
             }
             Keepsake::Calendar(year) => {
-                let pdf = library.export_calendar(person, year, folder)?;
+                let pdf = library.export_calendar(person, year, faces, folder)?;
                 (format!("Calendrier enregistré : {}, une page A4 par mois.", named(&pdf)), pdf)
             }
             Keepsake::Mosaic => {
@@ -144,6 +175,8 @@ impl Gallery {
             true => self.ids.clone(),
             false => self.ids.iter().copied().filter(|id| self.picks.picked.contains(id)).collect(),
         };
+        let faces: Vec<Option<FaceId>> =
+            self.keepsakes.preview.iter().flat_map(|preview| &preview.periods).map(|period| Some(period.first()?.face)).collect();
         let folders = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(folders))) = folders.await else { return };
@@ -152,10 +185,13 @@ impl Gallery {
                 this.keepsakes.making = Some(keepsake.making());
                 cx.notify();
                 let library = this.library.clone();
-                Self::background(cx, move || keepsake.make(&library, person, &ids, &folder), |this, made, cx| {
+                Self::background(cx, move || keepsake.make(&library, person, &ids, &faces, &folder), move |this, made, cx| {
                     this.keepsakes.making = None;
                     match made {
                         Ok((said, path)) => {
+                            if keepsake.choices().is_some() {
+                                this.keepsakes.preview = None;
+                            }
                             cx.reveal_path(&path);
                             this.tell(said);
                         }
@@ -167,6 +203,140 @@ impl Gallery {
             .ok();
         })
         .detach();
+    }
+
+    /// Choisit les portraits de `keepsake` et les montre, à vérifier avant de le créer.
+    fn preview_keepsake(&mut self, keepsake: Keepsake, cx: &mut Context<Self>) {
+        let (Some(person), Some((choosing, choices))) = (self.people.selected, keepsake.choices()) else { return };
+        if self.keepsakes.making.is_some() {
+            return;
+        }
+        self.keepsakes.making = Some(choosing);
+        let library = self.library.clone();
+        Self::background(cx, move || choices(&library, person), move |this, periods, cx| {
+            this.keepsakes.making = None;
+            match periods {
+                Ok(periods) => this.keepsakes.preview = Some(Preview { person, keepsake, periods }),
+                Err(err) => this.tell(super::words::said(&err)),
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.keepsakes.preview = None;
+        cx.notify();
+    }
+
+    /// « Changer de photo » : le portrait suivant de la période passe devant,
+    /// de préférence un portrait qu'aucune autre période ne montre.
+    fn change_preview_photo(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(preview) = self.keepsakes.preview.as_mut() else { return };
+        let elsewhere: Vec<FaceId> =
+            preview.periods.iter().enumerate().filter(|(other, _)| *other != at).filter_map(|(_, period)| Some(period.first()?.face)).collect();
+        if let Some(period) = preview.periods.get_mut(at).filter(|period| !period.is_empty()) {
+            for _ in 0..period.len() {
+                period.rotate_left(1);
+                if !elsewhere.contains(&period[0].face) {
+                    break;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// « Ce n'est pas la bonne personne » : le visage quitte la personne, et
+    /// le portrait suivant de la période prend sa place.
+    fn wrong_person_in_preview(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(preview) = self.keepsakes.preview.as_mut() else { return };
+        let Some(face) = preview.periods.get(at).and_then(|period| Some(period.first()?.face)) else { return };
+        for period in &mut preview.periods {
+            period.retain(|choice| choice.face != face);
+        }
+        // Une page se passe d'une période vide ; un calendrier garde ses douze mois.
+        if preview.keepsake == Keepsake::Years {
+            preview.periods.retain(|period| !period.is_empty());
+        }
+        let library = self.library.clone();
+        Self::background(cx, move || library.detach_face(face), |this, detached, cx| {
+            match detached {
+                Ok(()) => this.face_corrected(),
+                Err(err) => this.report("Le retrait", &err),
+            }
+            this.reload(cx);
+        });
+        cx.notify();
+    }
+
+    /// Aperçu d'un souvenir, par-dessus la grille.
+    pub(super) fn render_preview(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let preview = self.keepsakes.preview.as_ref().filter(|preview| Some(preview.person) == self.people.selected)?;
+        let keepsake = preview.keepsake;
+        let calendar = matches!(keepsake, Keepsake::Calendar(_));
+        let shown: Vec<(Option<PortraitChoice>, usize)> = preview.periods.iter().map(|period| (period.first().cloned(), period.len())).collect();
+        let count = shown.iter().filter(|(choice, _)| choice.is_some()).count();
+        // Le calendrier montre la photo entière, la page le visage seul.
+        let (source, width) = if calendar { (Source::Media, PREVIEW_SIDE * PHOTO_RATIO) } else { (Source::Face, PREVIEW_SIDE) };
+        let image = |choice: &PortraitChoice| if calendar { choice.media } else { choice.face };
+        let wanted: Vec<i64> = shown.iter().filter_map(|(choice, _)| choice.as_ref().map(image)).collect();
+        self.request_images(source, &wanted, cx);
+        let cache = if calendar { &self.thumbs } else { &self.people.portraits };
+        let cards: Vec<_> = shown
+            .into_iter()
+            .enumerate()
+            .map(|(at, (choice, choices))| {
+                let picture = div().id(("preview-picture", at)).w(px(width)).h(px(PREVIEW_SIDE)).rounded_md().overflow_hidden();
+                let picture = match choice.as_ref().and_then(|choice| cache.get(image(choice))) {
+                    Some(loaded) => picture.child(img(loaded.clone()).size_full().object_fit(ObjectFit::Cover)),
+                    None => picture.bg(rgb(0x2a2a2a)),
+                };
+                let caption = choice.as_ref().map_or_else(|| "Aucune photo".to_string(), |choice| choice.caption.clone());
+                let wrong = choice.is_some().then(|| {
+                    tag(("preview-wrong", at), "Ce n'est pas la bonne personne".to_string(), false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.wrong_person_in_preview(at, cx)))
+                });
+                let change = (choices > 1).then(|| {
+                    tag(("preview-change", at), "Changer de photo".to_string(), false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.change_preview_photo(at, cx)))
+                });
+                div()
+                    .w(px(width.max(PREVIEW_SIDE + 70.0)))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .children(calendar.then(|| div().text_base().child(MONTHS[at % 12])))
+                    .child(picture)
+                    .child(div().text_sm().text_color(rgb(if calendar { 0x909090 } else { 0xe0e0e0 })).child(caption))
+                    .children(wrong)
+                    .children(change)
+            })
+            .collect();
+        let (said, create) = match keepsake {
+            Keepsake::Calendar(year) => (format!("Calendrier {year} : la photo de chaque mois. Vérifiez-les, puis créez le calendrier."), "Créer le calendrier…"),
+            _ => (
+                format!("Au fil des ans : {}, du plus ancien au plus récent. Vérifiez-les, puis créez la page.", super::words::count(count, "portrait")),
+                "Créer la page…",
+            ),
+        };
+        let create = chip(("preview-create", 0), create, true).on_click(cx.listener(move |this, _, _, cx| this.make_keepsake(keepsake, cx)));
+        let cancel = chip(("preview-cancel", 0), "Annuler", false).on_click(cx.listener(|this, _, _, cx| this.close_preview(cx)));
+        Some(
+            div()
+                .id("keepsake-preview")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgb(0x1a1a1a))
+                .flex()
+                .flex_col()
+                .child(div().flex().flex_wrap().items_center().gap_2().p_2().child(div().flex_1().child(said)).child(create).child(cancel))
+                .child(
+                    div().id("preview-pictures").flex_1().min_h_0().overflow_y_scroll().child(div().flex().flex_wrap().gap_3().p_3().children(cards)),
+                ),
+        )
     }
 
     /// Par-dessus la grille pendant qu'un souvenir se fabrique.
@@ -209,8 +379,13 @@ impl Gallery {
             let scope = Scope::BestOf(person, mood);
             chip((id, 0), label, self.scope == scope).on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
         };
+        let previewed = self.keepsakes.preview.as_ref().map(|preview| preview.keepsake);
+        // Un souvenir à aperçu montre d'abord ses portraits ; les autres demandent tout de suite le dossier.
         let make = |id, label: String, keepsake: Keepsake| {
-            tag((id, 0), label, false).on_click(cx.listener(move |this, _, _, cx| this.make_keepsake(keepsake, cx)))
+            tag((id, 0), label, previewed == Some(keepsake)).on_click(cx.listener(move |this, _, _, cx| match keepsake.choices() {
+                Some(_) => this.preview_keepsake(keepsake, cx),
+                None => this.make_keepsake(keepsake, cx),
+            }))
         };
         let year = next_year();
         let send = match self.picks.picked.len() {

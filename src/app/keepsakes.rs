@@ -4,7 +4,7 @@ use super::Library;
 use crate::domain::mosaic::{self, Tile};
 use crate::domain::portraits::{self, Mood, Portrait};
 use crate::domain::timeline::Month;
-use crate::domain::{MediaId, PersonId, Picture, age};
+use crate::domain::{FaceId, MediaId, PersonId, Picture, age, calendar};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,17 +13,30 @@ use std::path::{Path, PathBuf};
 const YEARS_PORTRAITS: usize = 150;
 /// Côté des portraits de cette page.
 const YEARS_SIDE: u32 = 640;
-/// Grand côté des photos du calendrier : net à l'impression sur une demi-page A4.
-const CALENDAR_SIDE: u32 = 2000;
-/// La mosaïque compte ce nombre de tuiles par côté, chacune de ce nombre de points.
+/// Grand côté des photos du calendrier avant recadrage : une photo debout
+/// reste nette à l'impression une fois ramenée au format large.
+const CALENDAR_SIDE: u32 = 3000;
+/// Portraits proposés pour une période de cette page ou un mois du calendrier, au plus.
+const CHOICES: usize = 12;
+/// La mosaïque compte ce nombre de tuiles par côté, chacune de ce nombre de
+/// points : assez pour reconnaître chaque photo en grossissant.
 const MOSAIC_TILES: u32 = 80;
-const MOSAIC_TILE_SIDE: u32 = 40;
+const MOSAIC_TILE_SIDE: u32 = 120;
 /// En dessous, les photos de la personne se répéteraient trop : celles du
 /// reste de la bibliothèque complètent les tuiles.
 const MOSAIC_ENOUGH: usize = 300;
 const MOSAIC_MOST: usize = 3000;
 /// Grand côté des photos envoyées : belles sur un écran, légères à transmettre.
 const SENT_SIDE: u32 = 2048;
+
+/// Portrait proposé pour un souvenir, à valider par l'utilisateur.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortraitChoice {
+    pub face: FaceId,
+    pub media: MediaId,
+    /// « mars 2021 · 2 ans ».
+    pub caption: String,
+}
 
 /// Ce qu'un envoi a fait des photos demandées.
 #[derive(Debug, Default, PartialEq)]
@@ -61,13 +74,33 @@ impl Library {
         reader.portrait_in(&catalog.media_path(portrait.media)?, catalog.media_turns(portrait.media)?, portrait.bounds, side)
     }
 
-    /// Enregistre dans `folder` la page « au fil des ans » de `person` : un
-    /// beau portrait par mois, du plus ancien au plus récent.
-    pub fn export_years(&self, person: PersonId, folder: &Path) -> Result<PathBuf> {
+    /// Portraits possibles de la page « au fil des ans » de `person`, mois
+    /// par mois du plus ancien au plus récent ; dans chaque mois, le meilleur
+    /// d'abord. L'utilisateur y fait son choix avant [`Self::export_years`].
+    pub fn years_choices(&self, person: PersonId) -> Result<Vec<Vec<PortraitChoice>>> {
         let portraits = self.read_portraits(person)?;
-        let chosen = portraits::along_the_years(&portraits, YEARS_PORTRAITS);
-        ensure!(chosen.len() >= 2, "il faut des portraits nets pris au moins deux mois différents");
+        let periods = portraits::along_the_years(&portraits, YEARS_PORTRAITS);
+        ensure!(periods.len() >= 2, "il faut des portraits nets pris au moins deux mois différents");
         let birth = self.catalog()?.birth(person)?;
+        Ok(periods.iter().map(|period| period.iter().take(CHOICES).map(|portrait| Self::offered(portrait, birth.as_deref())).collect()).collect())
+    }
+
+    fn offered(portrait: &Portrait, birth: Option<&str>) -> PortraitChoice {
+        PortraitChoice { face: portrait.face, media: portrait.media, caption: Self::caption(portrait, birth) }
+    }
+
+    /// Portraits de `person` parmi lesquels `faces` désigne ceux d'un souvenir.
+    fn chosen(&self, person: PersonId) -> Result<(Vec<Portrait>, Option<String>)> {
+        let catalog = self.catalog()?;
+        Ok((catalog.portraits(person)?, catalog.birth(person)?))
+    }
+
+    /// Enregistre dans `folder` la page « au fil des ans » de `person`, faite
+    /// des portraits `faces` dans cet ordre.
+    pub fn export_years(&self, person: PersonId, faces: &[FaceId], folder: &Path) -> Result<PathBuf> {
+        let (portraits, birth) = self.chosen(person)?;
+        let chosen: Vec<&Portrait> = faces.iter().filter_map(|face| portraits.iter().find(|portrait| portrait.face == *face)).collect();
+        ensure!(chosen.len() >= 2, "il faut au moins deux portraits");
         let mut frames = Vec::with_capacity(chosen.len());
         for (done, portrait) in chosen.iter().enumerate() {
             self.set_task(Some(done as f32 / chosen.len() as f32));
@@ -83,27 +116,29 @@ impl Library {
         Ok(path)
     }
 
-    /// Enregistre dans `folder` le calendrier `year` de `person` : le plus
-    /// beau portrait pris chaque mois, toutes années confondues.
-    pub fn export_calendar(&self, person: PersonId, year: u16, folder: &Path) -> Result<PathBuf> {
+    /// Photos possibles de chaque mois du calendrier de `person`, janvier en
+    /// tête ; dans chaque mois, celle qu'on propose d'abord. L'utilisateur y
+    /// fait son choix avant [`Self::export_calendar`].
+    pub fn calendar_choices(&self, person: PersonId) -> Result<Vec<Vec<PortraitChoice>>> {
         let portraits = self.read_portraits(person)?;
-        let mut months: Vec<Option<&Portrait>> = portraits::month_by_month(&portraits).to_vec();
-        // Un mois sans portrait reçoit l'un des plus beaux qui restent.
-        let used: HashSet<MediaId> = months.iter().flatten().map(|portrait| portrait.media).collect();
-        let mut spare = portraits::best(&portraits, Mood::Smiles, 24).into_iter().filter(|portrait| !used.contains(&portrait.media));
-        for month in months.iter_mut().filter(|month| month.is_none()) {
-            *month = spare.next();
-        }
-        // Moins de douze beaux portraits : ils reviennent à tour de rôle.
-        let chosen: Vec<&Portrait> = months.iter().flatten().copied().collect();
-        ensure!(!chosen.is_empty(), "aucun portrait assez net pour un calendrier");
-        for (at, month) in months.iter_mut().filter(|month| month.is_none()).enumerate() {
-            *month = Some(chosen[at % chosen.len()]);
-        }
+        let months = portraits::month_by_month(&portraits, CHOICES);
+        ensure!(months.iter().any(|month| !month.is_empty()), "aucun portrait assez net pour un calendrier");
+        let birth = self.catalog()?.birth(person)?;
+        Ok(months.iter().map(|month| month.iter().map(|portrait| Self::offered(portrait, birth.as_deref())).collect()).collect())
+    }
+
+    /// Enregistre dans `folder` le calendrier `year` de `person`. `faces` :
+    /// le portrait de chaque mois, janvier en tête ; `None` laisse le mois sans photo.
+    pub fn export_calendar(&self, person: PersonId, year: u16, faces: &[Option<FaceId>], folder: &Path) -> Result<PathBuf> {
+        let (portraits, _) = self.chosen(person)?;
+        let of = |face: &Option<FaceId>| portraits.iter().find(|portrait| Some(portrait.face) == *face);
+        let months: Vec<Option<&Portrait>> = (0..12).map(|month| faces.get(month).and_then(of)).collect();
+        ensure!(months.iter().any(Option::is_some), "aucune photo choisie pour le calendrier");
         let mut photos = Vec::with_capacity(12);
         for (done, month) in months.iter().enumerate() {
             self.set_task(Some(done as f32 / 12.0));
-            photos.push(month.and_then(|portrait| self.picture(portrait.media, CALENDAR_SIDE).ok()));
+            let photo = month.and_then(|portrait| Some((self.picture(portrait.media, CALENDAR_SIDE).ok()?, portrait.bounds)));
+            photos.push(photo.map(|(picture, face)| calendar::photo(&picture, face)));
         }
         self.set_task(None);
         let path = self.free_path(&folder.join(format!("Calendrier {year} {}.pdf", self.person_name(person)?)))?;

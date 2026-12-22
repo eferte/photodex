@@ -101,8 +101,14 @@ fn make_keepsake(library: &app::Library, args: &[String]) -> anyhow::Result<()> 
     let (person, folder) = (person_called(library, name)?.id, std::path::Path::new(folder));
     let started = std::time::Instant::now();
     match kind.as_str() {
-        "years" => println!("{}", library.export_years(person, folder)?.display()),
-        "calendar" => println!("{}", library.export_calendar(person, 2027, folder)?.display()),
+        "years" => {
+            let faces: Vec<_> = library.years_choices(person)?.iter().filter_map(|period| Some(period.first()?.face)).collect();
+            println!("{}", library.export_years(person, &faces, folder)?.display())
+        }
+        "calendar" => {
+            let faces: Vec<_> = library.calendar_choices(person)?.iter().map(|month| Some(month.first()?.face)).collect();
+            println!("{}", library.export_calendar(person, 2027, &faces, folder)?.display())
+        }
         "mosaic" => println!("{}", library.export_mosaic(person, folder)?.display()),
         "send" => println!("{:?}", library.send_photos(person, &library.catalog()?.media_ids(Some(person))?, folder)?),
         other => anyhow::bail!("souvenir inconnu : {other}"),
