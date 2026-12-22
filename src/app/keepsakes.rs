@@ -1,12 +1,12 @@
 //! Souvenirs d'une personne : ce qu'on tire de ses photos pour le garder ou l'offrir.
 
 use super::Library;
-use crate::domain::mosaic::{self, Tile};
+use crate::domain::mosaic::{Plan, Tile, Zone};
 use crate::domain::portraits::{self, Mood, Portrait};
 use crate::domain::timeline::Month;
 use crate::domain::{FaceId, MediaId, PersonId, Picture, age, calendar};
 use anyhow::{Context as _, Result, ensure};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Nombre de portraits de la page « au fil des ans », au plus.
@@ -18,10 +18,9 @@ const YEARS_SIDE: u32 = 640;
 const CALENDAR_SIDE: u32 = 3000;
 /// Portraits proposés pour une période de cette page ou un mois du calendrier, au plus.
 const CHOICES: usize = 12;
-/// La mosaïque compte ce nombre de tuiles par côté, chacune de ce nombre de
-/// points : assez pour reconnaître chaque photo en grossissant.
-const MOSAIC_TILES: u32 = 80;
-const MOSAIC_TILE_SIDE: u32 = 120;
+/// Côté de l'aperçu d'une mosaïque, en points, à peu près : assez pour
+/// reconnaître les photos en grossissant, et calculé en une seconde.
+const MOSAIC_PREVIEW_WIDTH: u32 = 3840;
 /// En dessous, les photos de la personne se répéteraient trop : celles du
 /// reste de la bibliothèque complètent les tuiles.
 const MOSAIC_ENOUGH: usize = 300;
@@ -36,6 +35,63 @@ pub struct PortraitChoice {
     pub media: MediaId,
     /// « mars 2021 · 2 ans ».
     pub caption: String,
+}
+
+/// Forme d'une mosaïque : son nombre de tuiles par côté, et le côté de
+/// chaque tuile en points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MosaicShape {
+    pub cols: u32,
+    pub side: u32,
+}
+
+impl Default for MosaicShape {
+    fn default() -> Self {
+        Self { cols: 120, side: 80 }
+    }
+}
+
+/// Plan d'une mosaïque : la photo de chaque case. L'aperçu, ses détails et
+/// le fichier en sortent, donc montrent les mêmes photos.
+pub struct MosaicDraft {
+    person: PersonId,
+    plan: Plan,
+    /// La photo de chaque tuile du plan.
+    media: Vec<MediaId>,
+    side: u32,
+}
+
+impl MosaicDraft {
+    pub fn cols(&self) -> u32 {
+        self.plan.cols() as u32
+    }
+
+    /// Côté des vignettes de la mosaïque en petit, en points.
+    pub fn small_side(&self) -> u32 {
+        self.side
+    }
+}
+
+impl MosaicShape {
+    /// Côté de l'image, en points.
+    pub fn width(self) -> u32 {
+        self.cols * self.side
+    }
+
+    fn points(self) -> u64 {
+        u64::from(self.width()).pow(2)
+    }
+
+    /// Mémoire que demande la création, en octets. Mesuré de 1 600 à
+    /// 19 200 points de côté : 130 Mo, plus 10,5 octets par point.
+    pub fn memory(self) -> u64 {
+        130_000_000 + self.points() * 21 / 2
+    }
+
+    /// Taille du fichier, en octets, à peu près : 0,55 octet par point, mesuré.
+    pub fn file_size(self) -> u64 {
+        self.points() * 11 / 20
+    }
 }
 
 /// Ce qu'un envoi a fait des photos demandées.
@@ -146,12 +202,40 @@ impl Library {
         Ok(path)
     }
 
-    /// Enregistre dans `folder` la mosaïque de `person` : son plus beau
-    /// portrait, recomposé avec ses photos.
-    pub fn export_mosaic(&self, person: PersonId, folder: &Path) -> Result<PathBuf> {
+    /// Portraits que la mosaïque de `person` peut recomposer, le plus beau
+    /// d'abord. L'utilisateur y fait son choix avant [`Self::export_mosaic`].
+    pub fn mosaic_choices(&self, person: PersonId) -> Result<Vec<Vec<PortraitChoice>>> {
         let portraits = self.read_portraits(person)?;
-        let best = portraits::best(&portraits, Mood::Smiles, 1);
-        let target = self.upright(best.first().context("aucun portrait assez net pour une mosaïque")?, MOSAIC_TILES * 8)?;
+        let best = portraits::best(&portraits, Mood::Smiles, CHOICES);
+        ensure!(!best.is_empty(), "aucun portrait assez net pour une mosaïque");
+        let birth = self.catalog()?.birth(person)?;
+        Ok(vec![best.into_iter().map(|portrait| Self::offered(portrait, birth.as_deref())).collect()])
+    }
+
+    /// Tuiles de `side` points des photos de rangs `wanted` dans `media`.
+    /// `told` : l'avancement est montré à l'utilisateur.
+    fn tiles(&self, media: &[MediaId], wanted: &[usize], side: u32, told: bool) -> Result<HashMap<usize, Tile>> {
+        let catalog = self.catalog()?;
+        let mut tiles = HashMap::with_capacity(wanted.len());
+        for (done, &at) in wanted.iter().enumerate() {
+            if told && done % 50 == 0 {
+                self.set_task(Some(done as f32 / wanted.len() as f32));
+            }
+            let thumb = catalog.thumbnail(media[at]).ok().flatten().and_then(|jpeg| self.images.decode(&jpeg).ok());
+            tiles.extend(thumb.map(|thumb| (at, Tile::of(&thumb, side))));
+        }
+        if told {
+            self.set_task(None);
+        }
+        Ok(tiles)
+    }
+
+    /// Plan de la mosaïque du portrait `face` de `person` en `cols` vignettes
+    /// par côté, et cette mosaïque en petit.
+    pub fn mosaic_draft(&self, person: PersonId, face: FaceId, cols: u32) -> Result<(MosaicDraft, Picture)> {
+        let (portraits, _) = self.chosen(person)?;
+        let portrait = portraits.iter().find(|portrait| portrait.face == face).context("ce portrait n'est plus à cette personne")?;
+        let target = self.upright(portrait, cols * 8)?;
         let catalog = self.catalog()?;
         let mut ids = catalog.media_ids(Some(person))?;
         if ids.len() < MOSAIC_ENOUGH {
@@ -159,17 +243,28 @@ impl Library {
             ids.extend(catalog.media_ids(None)?.into_iter().filter(|id| !own.contains(id)));
         }
         ids.truncate(MOSAIC_MOST);
-        let mut tiles = Vec::with_capacity(ids.len());
-        for (done, id) in ids.iter().enumerate() {
-            if done % 50 == 0 {
-                self.set_task(Some(done as f32 / ids.len() as f32));
-            }
-            let thumb = catalog.thumbnail(*id).ok().flatten().and_then(|jpeg| self.images.decode(&jpeg).ok());
-            tiles.extend(thumb.map(|thumb| Tile::of(&thumb, MOSAIC_TILE_SIDE)));
-        }
-        self.set_task(None);
-        let made = mosaic::mosaic(&target, MOSAIC_TILES, &tiles, MOSAIC_TILE_SIDE).context("aucune photo pour les tuiles")?;
-        let path = self.free_path(&folder.join(format!("Mosaïque {}.jpg", self.person_name(person)?)))?;
+        let side = (MOSAIC_PREVIEW_WIDTH / cols.max(1)).clamp(16, 48);
+        let all: Vec<usize> = (0..ids.len()).collect();
+        let mut read: Vec<(usize, Tile)> = self.tiles(&ids, &all, side, true)?.into_iter().collect();
+        read.sort_unstable_by_key(|(at, _)| *at);
+        let (media, tiles): (Vec<MediaId>, Vec<Tile>) = read.into_iter().map(|(at, tile)| (ids[at], tile)).unzip();
+        let plan = Plan::of(&target, cols, &tiles).context("aucune photo pour les tuiles")?;
+        let small = plan.draw(plan.whole(), side, |at| tiles.get(at));
+        Ok((MosaicDraft { person, plan, media, side }, small))
+    }
+
+    /// La zone `zone` de la mosaïque, avec des vignettes de `side` points.
+    pub fn mosaic_detail(&self, draft: &MosaicDraft, zone: Zone, side: u32) -> Result<Picture> {
+        let tiles = self.tiles(&draft.media, &draft.plan.shown(zone), side, false)?;
+        Ok(draft.plan.draw(zone, side, |at| tiles.get(&at)))
+    }
+
+    /// Enregistre dans `folder` la mosaïque, avec des vignettes de `side` points.
+    pub fn export_mosaic(&self, draft: &MosaicDraft, side: u32, folder: &Path) -> Result<PathBuf> {
+        let whole = draft.plan.whole();
+        let tiles = self.tiles(&draft.media, &draft.plan.shown(whole), side, true)?;
+        let made = draft.plan.draw(whole, side, |at| tiles.get(&at));
+        let path = self.free_path(&folder.join(format!("Mosaïque {}.jpg", self.person_name(draft.person)?)))?;
         self.images.save_jpeg(&made, &path)?;
         Ok(path)
     }

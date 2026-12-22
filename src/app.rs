@@ -1,7 +1,7 @@
 //! Cas d'usage de la bibliothèque. Ne dépend que du domaine et de ses ports.
 
 mod keepsakes;
-pub use keepsakes::PortraitChoice;
+pub use keepsakes::{MosaicDraft, MosaicShape, PortraitChoice};
 mod people;
 mod portraits;
 

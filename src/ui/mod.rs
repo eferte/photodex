@@ -8,6 +8,7 @@ mod editor;
 mod icons;
 mod keepsakes;
 mod keyboard;
+mod lens;
 mod menu;
 mod parallax;
 mod people;

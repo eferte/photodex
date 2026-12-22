@@ -6,11 +6,14 @@ use super::editor::chip;
 use super::scope::{Scope, tag};
 use super::text_input::{KeyOutcome, TextInput, typing};
 use super::thumbs::Source;
-use crate::app::{Library, PortraitChoice};
+use crate::app::{Library, MosaicDraft, MosaicShape, PortraitChoice};
 use crate::domain::portraits::Mood;
 use crate::domain::calendar::{MONTHS, PHOTO_RATIO};
 use crate::domain::{FaceId, MediaId, PersonId, age, format_timestamp};
 use gpui::{Context, KeyDownEvent, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px, rgb};
+use std::sync::Arc;
+
+mod mosaic;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Keepsakes {
@@ -23,6 +26,8 @@ pub(super) struct Keepsakes {
     dating: bool,
     /// Aperçu d'un souvenir, à vérifier avant de le créer.
     preview: Option<Preview>,
+    /// Forme de la mosaïque, gardée d'un aperçu à l'autre.
+    shape: MosaicShape,
 }
 
 struct Preview {
@@ -31,11 +36,13 @@ struct Preview {
     /// Portraits possibles de chaque période ; le premier est celui qu'on
     /// montre. Un mois du calendrier peut rester sans portrait.
     periods: Vec<Vec<PortraitChoice>>,
+    /// La mosaïque du portrait et du nombre de vignettes choisis, une fois prête.
+    mosaic: Option<mosaic::MosaicView>,
 }
 
 impl Keepsakes {
     pub(super) fn new(cx: &mut Context<Gallery>) -> Self {
-        Self { making: None, born: None, birth: TextInput::new(cx), dating: false, preview: None }
+        Self { making: None, born: None, birth: TextInput::new(cx), dating: false, preview: None, shape: MosaicShape::default() }
     }
 
     pub(super) fn previewing(&self) -> bool {
@@ -72,12 +79,21 @@ impl Keepsake {
         match self {
             Keepsake::Years => Some(("Au fil des ans : choix d'un portrait par mois…", Library::years_choices)),
             Keepsake::Calendar(_) => Some(("Calendrier : choix de la photo de chaque mois…", Library::calendar_choices)),
-            Keepsake::Mosaic | Keepsake::Send => None,
+            Keepsake::Mosaic => Some(("Mosaïque : choix du portrait…", Library::mosaic_choices)),
+            Keepsake::Send => None,
         }
     }
 
     /// `faces` : le portrait validé de chaque période de l'aperçu.
-    fn make(self, library: &Library, person: PersonId, ids: &[MediaId], faces: &[Option<FaceId>], folder: &Path) -> anyhow::Result<(String, PathBuf)> {
+    fn make(
+        self,
+        library: &Library,
+        person: PersonId,
+        ids: &[MediaId],
+        faces: &[Option<FaceId>],
+        mosaic: Option<(Arc<MosaicDraft>, u32)>,
+        folder: &Path,
+    ) -> anyhow::Result<(String, PathBuf)> {
         let named = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(match self {
             Keepsake::Years => {
@@ -90,8 +106,9 @@ impl Keepsake {
                 (format!("Calendrier enregistré : {}, une page A4 par mois.", named(&pdf)), pdf)
             }
             Keepsake::Mosaic => {
-                let mosaic = library.export_mosaic(person, folder)?;
-                (format!("Mosaïque enregistrée : {}.", named(&mosaic)), mosaic)
+                let (draft, side) = mosaic.ok_or_else(|| anyhow::anyhow!("la mosaïque se prépare encore"))?;
+                let made = library.export_mosaic(&draft, side, folder)?;
+                (format!("Mosaïque enregistrée : {}, {} points de côté.", named(&made), draft.cols() * side), made)
             }
             Keepsake::Send => {
                 let sent = library.send_photos(person, ids, folder)?;
@@ -177,6 +194,7 @@ impl Gallery {
         };
         let faces: Vec<Option<FaceId>> =
             self.keepsakes.preview.iter().flat_map(|preview| &preview.periods).map(|period| Some(period.first()?.face)).collect();
+        let mosaic = mosaic::chosen(self.keepsakes.preview.as_ref(), self.keepsakes.shape);
         let folders = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(folders))) = folders.await else { return };
@@ -185,12 +203,12 @@ impl Gallery {
                 this.keepsakes.making = Some(keepsake.making());
                 cx.notify();
                 let library = this.library.clone();
-                Self::background(cx, move || keepsake.make(&library, person, &ids, &faces, &folder), move |this, made, cx| {
+                Self::background(cx, move || keepsake.make(&library, person, &ids, &faces, mosaic, &folder), move |this, made, cx| {
                     this.keepsakes.making = None;
                     match made {
                         Ok((said, path)) => {
                             if keepsake.choices().is_some() {
-                                this.keepsakes.preview = None;
+                                this.close_preview(cx);
                             }
                             cx.reveal_path(&path);
                             this.tell(said);
@@ -216,7 +234,11 @@ impl Gallery {
         Self::background(cx, move || choices(&library, person), move |this, periods, cx| {
             this.keepsakes.making = None;
             match periods {
-                Ok(periods) => this.keepsakes.preview = Some(Preview { person, keepsake, periods }),
+                Ok(periods) => {
+                    this.close_preview(cx);
+                    this.keepsakes.preview = Some(Preview { person, keepsake, periods, mosaic: None });
+                    this.show_mosaic(cx);
+                }
                 Err(err) => this.tell(super::words::said(&err)),
             }
             cx.notify();
@@ -225,13 +247,19 @@ impl Gallery {
     }
 
     pub(super) fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.keepsakes.preview = None;
+        let mosaic = self.keepsakes.preview.take().and_then(|preview| preview.mosaic);
+        for image in mosaic.into_iter().flat_map(mosaic::MosaicView::images) {
+            cx.drop_image(image, None);
+        }
         cx.notify();
     }
 
     /// « Changer de photo » : le portrait suivant de la période passe devant,
     /// de préférence un portrait qu'aucune autre période ne montre.
     fn change_preview_photo(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.keepsakes.making.is_some() {
+            return;
+        }
         let Some(preview) = self.keepsakes.preview.as_mut() else { return };
         let elsewhere: Vec<FaceId> =
             preview.periods.iter().enumerate().filter(|(other, _)| *other != at).filter_map(|(_, period)| Some(period.first()?.face)).collect();
@@ -243,12 +271,16 @@ impl Gallery {
                 }
             }
         }
+        self.show_mosaic(cx);
         cx.notify();
     }
 
     /// « Ce n'est pas la bonne personne » : le visage quitte la personne, et
     /// le portrait suivant de la période prend sa place.
     fn wrong_person_in_preview(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.keepsakes.making.is_some() {
+            return;
+        }
         let Some(preview) = self.keepsakes.preview.as_mut() else { return };
         let Some(face) = preview.periods.get(at).and_then(|period| Some(period.first()?.face)) else { return };
         for period in &mut preview.periods {
@@ -266,6 +298,7 @@ impl Gallery {
             }
             this.reload(cx);
         });
+        self.show_mosaic(cx);
         cx.notify();
     }
 
@@ -315,6 +348,7 @@ impl Gallery {
             })
             .collect();
         let (said, create) = match keepsake {
+            Keepsake::Mosaic => ("Mosaïque : le portrait à recomposer avec les photos, et sa forme. Vérifiez, puis créez la mosaïque.".to_string(), "Créer la mosaïque…"),
             Keepsake::Calendar(year) => (format!("Calendrier {year} : la photo de chaque mois. Vérifiez-les, puis créez le calendrier."), "Créer le calendrier…"),
             _ => (
                 format!("Au fil des ans : {}, du plus ancien au plus récent. Vérifiez-les, puis créez la page.", super::words::count(count, "portrait")),
@@ -323,6 +357,7 @@ impl Gallery {
         };
         let create = chip(("preview-create", 0), create, true).on_click(cx.listener(move |this, _, _, cx| this.make_keepsake(keepsake, cx)));
         let cancel = chip(("preview-cancel", 0), "Annuler", false).on_click(cx.listener(|this, _, _, cx| this.close_preview(cx)));
+        let shape = self.keepsakes.preview.as_ref().filter(|preview| preview.keepsake == Keepsake::Mosaic).map(|preview| self.render_mosaic(preview, cx));
         Some(
             div()
                 .id("keepsake-preview")
@@ -334,7 +369,7 @@ impl Gallery {
                 .flex_col()
                 .child(div().flex().flex_wrap().items_center().gap_2().p_2().child(div().flex_1().child(said)).child(create).child(cancel))
                 .child(
-                    div().id("preview-pictures").flex_1().min_h_0().overflow_y_scroll().child(div().flex().flex_wrap().gap_3().p_3().children(cards)),
+                    div().id("preview-pictures").flex_1().min_h_0().overflow_y_scroll().child(div().flex().flex_wrap().gap_3().p_3().children(cards).children(shape)),
                 ),
         )
     }

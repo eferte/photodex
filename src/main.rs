@@ -97,7 +97,9 @@ fn person_called(library: &app::Library, name: &str) -> anyhow::Result<domain::P
 }
 
 fn make_keepsake(library: &app::Library, args: &[String]) -> anyhow::Result<()> {
-    let [kind, name, folder] = args else { anyhow::bail!("attendu : <years|calendar|mosaic|send> <prénom> <dossier>") };
+    let [kind, name, folder, shape @ ..] = args else {
+        anyhow::bail!("attendu : <years|calendar|mosaic|send> <prénom> <dossier> [vignettes par côté] [points par vignette]")
+    };
     let (person, folder) = (person_called(library, name)?.id, std::path::Path::new(folder));
     let started = std::time::Instant::now();
     match kind.as_str() {
@@ -109,7 +111,16 @@ fn make_keepsake(library: &app::Library, args: &[String]) -> anyhow::Result<()> 
             let faces: Vec<_> = library.calendar_choices(person)?.iter().map(|month| Some(month.first()?.face)).collect();
             println!("{}", library.export_calendar(person, 2027, &faces, folder)?.display())
         }
-        "mosaic" => println!("{}", library.export_mosaic(person, folder)?.display()),
+        "mosaic" => {
+            let face = library.mosaic_choices(person)?.concat().first().map(|choice| choice.face);
+            let face = face.ok_or_else(|| anyhow::anyhow!("aucun portrait"))?;
+            let mut made = app::MosaicShape::default();
+            if let [cols, side] = shape {
+                made = app::MosaicShape { cols: cols.parse()?, side: side.parse()? };
+            }
+            let (draft, _) = library.mosaic_draft(person, face, made.cols)?;
+            println!("{}", library.export_mosaic(&draft, made.side, folder)?.display())
+        }
         "send" => println!("{:?}", library.send_photos(person, &library.catalog()?.media_ids(Some(person))?, folder)?),
         other => anyhow::bail!("souvenir inconnu : {other}"),
     }
@@ -265,6 +276,7 @@ fn main() {
         }
         Some("--keepsake") => {
             // `--keepsake <years|calendar|mosaic|send> <prénom> <dossier>` : le souvenir, sans fenêtre.
+            // Mosaïque : ajouter les vignettes par côté et les points par vignette.
             return report(make_keepsake(&library, &args[1..]));
         }
         Some("--details") => {

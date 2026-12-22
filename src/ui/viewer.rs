@@ -3,6 +3,7 @@
 
 use super::Gallery;
 use super::icons::{ACTIVE, busy_overlay, icon_button, separator};
+use super::lens::{self, Lens};
 use super::text_input::{TextInput, typing};
 use super::editor::Slider;
 use crate::domain::edit::{self, Adjustments, Stroke};
@@ -22,9 +23,6 @@ const FADE: Duration = Duration::from_millis(700);
 
 /// Côté maximal de l'image affichée ; au-delà, elle est réduite au chargement.
 const MAX_SIDE: u32 = 2560;
-/// Zoom par cran de molette (20 %) et par point de défilement au trackpad.
-const WHEEL_STEP: f32 = 0.18;
-const TRACKPAD_STEP: f32 = 0.006;
 const HEADER: f32 = 44.0;
 pub(super) const PANEL: f32 = 280.0;
 /// Déplacement d'une photo zoomée par appui sur Maj et une flèche, en points.
@@ -94,10 +92,7 @@ pub struct Viewer {
     slideshows: u64,
     /// Panneau d'informations, quand il est ouvert : la photo décrite et ses informations.
     info: Option<(MediaId, Vec<(String, String)>)>,
-    /// 1 = image entière dans la fenêtre.
-    zoom: f32,
-    /// Décalage de l'image par rapport au centre, en pixels d'écran.
-    pan: (f32, f32),
+    lens: Lens,
     drag_from: Option<Point<Pixels>>,
     faces: Vec<FaceTag>,
     show_faces: bool,
@@ -214,8 +209,7 @@ impl Viewer {
             slideshow: None,
             slideshows: 0,
             info: None,
-            zoom: 1.0,
-            pan: (0.0, 0.0),
+            lens: Lens::default(),
             drag_from: None,
             faces: Vec::new(),
             show_faces: true,
@@ -245,34 +239,8 @@ impl Viewer {
         self.focus.contains_focused(window, cx)
     }
 
-    /// Taille à l'écran de l'image entière, puis position et taille avec le zoom.
-    fn frame(&self, image: (f32, f32), stage: (f32, f32)) -> (f32, f32, f32, f32) {
-        let fit = (stage.0 / image.0).min(stage.1 / image.1);
-        let (w, h) = (image.0 * fit * self.zoom, image.1 * fit * self.zoom);
-        ((stage.0 - w) / 2.0 + self.pan.0, (stage.1 - h) / 2.0 + self.pan.1, w, h)
-    }
-
-    /// Change le zoom en gardant fixe le point `anchor` (relatif au centre).
-    fn zoom_by(&mut self, factor: f32, anchor: (f32, f32)) {
-        let zoom = (self.zoom * factor).clamp(1.0, MAX_ZOOM);
-        let ratio = zoom / self.zoom;
-        self.pan = (
-            anchor.0 - (anchor.0 - self.pan.0) * ratio,
-            anchor.1 - (anchor.1 - self.pan.1) * ratio,
-        );
-        self.zoom = zoom;
-    }
-
-    /// Empêche de faire sortir l'image de la zone d'affichage.
-    fn clamp_pan(&mut self, image: (f32, f32), stage: (f32, f32)) {
-        let (_, _, w, h) = self.frame(image, stage);
-        let (max_x, max_y) = (((w - stage.0) / 2.0).max(0.0), ((h - stage.1) / 2.0).max(0.0));
-        self.pan = (self.pan.0.clamp(-max_x, max_x), self.pan.1.clamp(-max_y, max_y));
-    }
-
     pub(super) fn reset_view(&mut self) {
-        self.zoom = 1.0;
-        self.pan = (0.0, 0.0);
+        self.lens = Lens::default();
     }
 }
 
@@ -390,7 +358,7 @@ impl Gallery {
     /// Point de l'image (en fractions) sous la souris.
     fn image_point(&self, position: Point<Pixels>, window: &Window) -> Option<(f32, f32)> {
         let (_, image) = self.displayed()?;
-        let (left, top, width, height) = self.viewer.frame(image, self.stage(window));
+        let (left, top, width, height) = self.viewer.lens.frame(image, self.stage(window));
         let (x, y) = stage_point(position);
         Some((((x - left) / width).clamp(0.0, 1.0), ((y - top) / height).clamp(0.0, 1.0)))
     }
@@ -585,8 +553,8 @@ impl Gallery {
     fn zoom(&mut self, factor: f32, anchor: (f32, f32), window: &Window, cx: &mut Context<Self>) {
         let Some((_, image)) = self.displayed() else { return };
         let stage = self.stage(window);
-        self.viewer.zoom_by(factor, anchor);
-        self.viewer.clamp_pan(image, stage);
+        self.viewer.lens.zoom_by(factor, anchor, MAX_ZOOM);
+        self.viewer.lens.clamp(image, stage);
         cx.notify();
     }
 
@@ -629,8 +597,8 @@ impl Gallery {
                     "up" => (0.0, PAN_STEP),
                     _ => (0.0, -PAN_STEP),
                 };
-                self.viewer.pan = (self.viewer.pan.0 + dx, self.viewer.pan.1 + dy);
-                self.viewer.clamp_pan(image, stage);
+                self.viewer.lens.move_by((dx, dy));
+                self.viewer.lens.clamp(image, stage);
                 cx.notify();
             }
             "left" => self.step(-1, window, cx),
@@ -653,14 +621,8 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Molette : un cran vaut un pas de zoom franc. Trackpad (deux doigts) :
-        // le zoom suit le geste, point par point.
-        let factor = match event.delta {
-            gpui::ScrollDelta::Lines(lines) => (lines.y * WHEEL_STEP).exp(),
-            gpui::ScrollDelta::Pixels(pixels) => (f32::from(pixels.y) * TRACKPAD_STEP).exp(),
-        };
         let anchor = self.anchor(event.position, window);
-        self.zoom(factor, anchor, window, cx);
+        self.zoom(lens::scroll_factor(event.delta), anchor, window, cx);
     }
 
     /// Pincement sur le trackpad : zoom autour des doigts.
@@ -712,7 +674,7 @@ impl Gallery {
         self.viewer.drawing = false;
         cx.notify();
         let Some((_, image)) = self.displayed() else { return };
-        let (left, top, width, height) = self.viewer.frame(image, self.stage(window));
+        let (left, top, width, height) = self.viewer.lens.frame(image, self.stage(window));
         let (x0, x1) = (from.0.min(to.0).max(left), from.0.max(to.0).min(left + width));
         let (y0, y1) = (from.1.min(to.1).max(top), from.1.max(to.1).min(top + height));
         if x1 - x0 < MIN_DRAWN || y1 - y0 < MIN_DRAWN {
@@ -754,11 +716,10 @@ impl Gallery {
             return;
         }
         let Some((_, image)) = self.displayed() else { return };
-        self.viewer.pan.0 += f32::from(event.position.x - from.x);
-        self.viewer.pan.1 += f32::from(event.position.y - from.y);
+        self.viewer.lens.move_by((f32::from(event.position.x - from.x), f32::from(event.position.y - from.y)));
         self.viewer.drag_from = Some(event.position);
         let stage = self.stage(window);
-        self.viewer.clamp_pan(image, stage);
+        self.viewer.lens.clamp(image, stage);
         cx.notify();
     }
 
@@ -827,7 +788,7 @@ impl Gallery {
 
         let stage = self.stage(window);
         let displayed = self.displayed();
-        let frame = displayed.as_ref().map(|(_, image)| self.viewer.frame(*image, stage));
+        let frame = displayed.as_ref().map(|(_, image)| self.viewer.lens.frame(*image, stage));
         // Pendant l'effet de parallaxe l'image bouge : les cadres ne tomberaient plus juste.
         let faces = frame
             .filter(|_| !self.viewer.in_effect())
@@ -959,7 +920,7 @@ impl Gallery {
             .child(icon_button("zoom-out", "zoom-out", "Dézoomer (touche -)").on_click(cx.listener(|this, _, window, cx| {
                 this.zoom(0.8, (0.0, 0.0), window, cx);
             })))
-            .child(format!("{} %", (self.viewer.zoom * 100.0).round()))
+            .child(format!("{} %", (self.viewer.lens.zoom * 100.0).round()))
             .child(icon_button("zoom-in", "zoom-in", "Zoomer (touche +) ; Maj et les flèches déplacent la photo zoomée").on_click(cx.listener(|this, _, window, cx| {
                 this.zoom(1.25, (0.0, 0.0), window, cx);
             })))
