@@ -131,3 +131,10 @@ Best-of, grimaces, portrait au fil des ans, calendrier et mosaïque partent de l
 ## Vignette d'une personne (22 décembre 2026)
 
 La vignette est le visage net le plus proche du visage moyen de la personne (empreintes SFace déjà stockées, aucun modèle nouveau). Mesuré sur 14 personnes de 26 à 302 visages : les visages les plus proches de la moyenne (0,82 à 0,94) sont de face ou de trois quarts ; les plus éloignés (0,32 à 0,74) sont des profils, des visages flous ou masqués. Le visage le plus net, pris jusque-là, donnait un profil ou des lunettes de soleil pour 5 personnes sur 20. Le choix est gardé dans `persons.cover` et refait quand la personne gagne un quart de visages.
+
+## Visages refusés, vérifiés, sans nom (23 décembre 2026)
+
+- **Un visage retiré d'une personne compte avec 0,1 de ressemblance en moins** (`REFUSED_DOUBT`), pour le proposer, le rattacher, ou dire que d'autres lui ressemblent. Ces visages, souvent flous, ressemblent un peu à tout le monde. La valeur 0,1 est un choix, à revoir avec plus de corrections.
+- **Ses suiveurs aussi.** Au réexamen, les visages partis avec un visage refusé servaient d'exemples au passage suivant. Mesuré sur une personne de 332 visages après deux refus, sur trois lancements : 326, 304, puis 99 visages avant ; 331 à chaque fois maintenant.
+- **Cadres emboîtés** : un cadre pris à 80 % dans un autre désigne le même visage (`NESTED`). Le clic va au cadre de devant, le plus petit.
+- **Écrans** : « Vérifier les visages… » montre 60 visages d'une personne, les plus éloignés de son visage moyen d'abord. « Visages sans nom… » en montre 300, les plus proches d'une personne nommée d'abord ; un prénom est proposé à partir de 0,4 de ressemblance.

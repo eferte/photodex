@@ -44,6 +44,7 @@ impl Gallery {
     pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         let scope = if self.scope == scope { Scope::All } else { scope };
         self.scope = scope;
+        self.close_face_screen(cx);
         self.marks.clear();
         self.paths.clear();
         self.search.input.text.clear();

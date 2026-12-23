@@ -130,6 +130,23 @@ impl Gallery {
         cx.notify();
     }
 
+    /// « Supprimer ce cadre » : le visage en cours de nommage perd son cadre.
+    pub(super) fn discard_named_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Naming::Known(face)) = self.viewer.naming.take() {
+            self.viewer.faces.retain(|tag| tag.id != face);
+            let library = self.library.clone();
+            Self::background(cx, move || library.discard_face(face), |this, discarded, cx| {
+                match discarded {
+                    Ok(()) => this.face_corrected(),
+                    Err(err) => this.report("La suppression du cadre", &err),
+                }
+                this.faces_changed(cx);
+            });
+        }
+        self.viewer.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn show_face_name(&mut self, face: FaceId, name: Option<String>) {
         if let Some(tag) = self.viewer.faces.iter_mut().find(|tag| tag.id == face) {
             tag.name = name;
@@ -169,9 +186,10 @@ impl Gallery {
             return Vec::new();
         }
         let (left, top, width, height) = frame;
-        viewer
-            .faces
-            .iter()
+        // Les grands cadres d'abord : un cadre pris dans un autre reste devant, donc cliquable.
+        let mut tags: Vec<&crate::domain::FaceTag> = viewer.faces.iter().collect();
+        tags.sort_by(|a, b| (b.bounds[2] * b.bounds[3]).total_cmp(&(a.bounds[2] * a.bounds[3])));
+        tags.into_iter()
             .map(|tag| {
                 let face = tag.id;
                 let [x, y, w, h] = tag.bounds;
@@ -196,7 +214,11 @@ impl Gallery {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_naming(face, window, cx);
+                        // Un clic atteint tous les cadres sous la souris, celui de devant le premier : lui seul répond.
+                        if !window.default_prevented() {
+                            window.prevent_default();
+                            this.start_naming(face, window, cx);
+                        }
                     }))
                     .child(
                         div()

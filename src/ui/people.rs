@@ -12,6 +12,10 @@ use gpui::{
 };
 use std::time::{Duration, Instant};
 
+pub(super) mod check;
+pub(super) mod closer;
+pub(super) mod unnamed;
+
 const PORTRAIT: f32 = 56.0;
 const MAX_LOOKALIKES: usize = 12;
 /// Côté du portrait agrandi au survol.
@@ -70,8 +74,9 @@ impl Gallery {
             self.people.corrected = None;
             self.people.reviewing = true;
             let library = self.library.clone();
-            Self::background(cx, move || library.review(), |this, reviewed, _| {
+            Self::background(cx, move || library.review(), |this, reviewed, cx| {
                 this.people.reviewing = false;
+                this.refresh_unnamed_faces(cx);
                 if let Err(err) = reviewed {
                     this.report("Le réexamen des visages", &err);
                 }
@@ -99,6 +104,7 @@ impl Gallery {
             self.scope = Scope::All;
             self.search.results = None;
         }
+        self.close_face_screen(cx);
         self.people.selected = selected;
         self.people.name.text = self
             .people
@@ -170,6 +176,7 @@ impl Gallery {
             );
         }
         if self.people.selected == Some(id) {
+            self.close_face_screen(cx);
             self.people.selected = None;
         }
         self.find_lookalikes();
@@ -246,6 +253,7 @@ impl Gallery {
 
     /// Annule la dernière fusion et sélectionne la personne qui réapparaît.
     fn undo_merge(&mut self, cx: &mut Context<Self>) {
+        self.close_face_screen(cx);
         match self.catalog.undo_merge() {
             Ok(restored) => self.people.selected = restored.filter(|_| !self.people.trash_view),
             Err(err) => self.report("L'annulation", &err),
@@ -286,6 +294,7 @@ impl Gallery {
     }
 
     fn toggle_trash_view(&mut self, cx: &mut Context<Self>) {
+        self.close_face_screen(cx);
         self.people.trash_view = !self.people.trash_view;
         self.people.selected = None;
         self.people.lookalikes.clear();
@@ -314,6 +323,7 @@ impl Gallery {
     }
 
     fn commit_name(&mut self, cx: &mut Context<Self>) {
+        self.close_face_screen(cx);
         let Some(id) = self.people.selected else { return };
         match self.catalog.name_person(id, &self.people.name.text) {
             // Si le nom existait déjà, les deux personnes ont été fusionnées.
@@ -440,7 +450,7 @@ impl Gallery {
         let trash_label =
             if self.people.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.people.trashed) };
         let trash = div()
-            .id("trash-view")
+            .id("trash-view").flex_none()
             .px_2()
             .py_1()
             .rounded_md()
@@ -463,11 +473,24 @@ impl Gallery {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(0x909090)).child(hint))
+                        .child(div().min_w_0().truncate().text_xs().text_color(rgb(0x909090)).child(hint))
+                        .children((!self.people.trash_view).then(|| {
+                            let unnamed = div()
+                                .id("unnamed-open").flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(|style| style.bg(rgb(0x3a3a3a)))
+                                .on_click(cx.listener(|this, _, window, cx| this.show_unnamed_faces(window, cx)))
+                                .child("Visages sans nom…");
+                            reachable(unnamed, "Visages sans nom…")
+                        }))
                         .child(trash)
                         .children((self.people.undoable > 0).then(|| {
                             let undo = div()
-                                .id("undo-merge")
+                                .id("undo-merge").flex_none()
                                 .px_2()
                                 .rounded_md()
                                 .cursor_pointer()
@@ -520,6 +543,10 @@ impl Gallery {
                         .text_color(rgb(0x909090))
                         .child("Entrée pour valider. Un nom déjà utilisé fusionne les deux personnes."),
                 )
+                .children(self.people.selected.map(|id| {
+                    super::editor::chip(("person-check", 0), "Vérifier les visages…", false)
+                        .on_click(cx.listener(move |this, _, window, cx| this.check_faces(id, window, cx)))
+                }))
                 .children(self.people.selected.map(|id| {
                     super::editor::chip(("person-drop", 0), "Ne plus proposer cette personne", false)
                         .on_click(cx.listener(move |this, _, _, cx| this.trash_person(id, cx)))

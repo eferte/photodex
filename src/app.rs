@@ -2,6 +2,7 @@
 
 mod keepsakes;
 pub use keepsakes::{MosaicDraft, MosaicShape, PortraitChoice};
+pub use people::UnnamedFace;
 mod people;
 mod portraits;
 

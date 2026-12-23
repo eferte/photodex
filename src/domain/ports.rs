@@ -1,7 +1,7 @@
 //! Ports : ce dont le cœur a besoin, implémenté par les adaptateurs.
 
 use super::cutout::{Click, Mask};
-use super::faces::{Candidate, KnownFace, Review};
+use super::faces::{Candidate, KnownFace, Placed, Review};
 use super::parallax::DepthMap;
 use super::portraits::{Expression, Portrait};
 use super::{
@@ -10,7 +10,7 @@ use super::{
 };
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Stockage persistant de la bibliothèque.
@@ -95,6 +95,9 @@ pub trait Catalog {
     /// Dit que ce visage n'est pas la personne à laquelle il est rattaché : il
     /// redevient celui d'un inconnu, et cette personne sera réexaminée.
     fn detach_face(&mut self, face: FaceId) -> Result<()>;
+    /// Retire le cadre de `face` : il devient un inconnu à la corbeille, donc
+    /// sans cadre, et le reste après une nouvelle analyse de la photo.
+    fn discard_face(&mut self, face: FaceId) -> Result<()>;
     /// Visages de `person` sur ces médias.
     fn person_faces_on(&self, person: PersonId, media: &[MediaId]) -> Result<Vec<FaceId>>;
     /// Dit que `person` ne figure pas sur ce média : ses visages qui s'y
@@ -110,6 +113,16 @@ pub trait Catalog {
     fn review_of(&self, person: PersonId) -> Result<Review>;
     /// Visages que l'utilisateur a rangés lui-même, avec leur personne.
     fn confirmed_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
+    /// Visages assez nets que personne n'a nommés, hors corbeille.
+    fn unnamed_faces(&self) -> Result<Vec<(FaceId, KnownFace)>>;
+    /// Donne ce visage, et lui seul, à la personne `name`.
+    fn give_face(&mut self, face: FaceId, name: &str) -> Result<()>;
+    /// Visages que l'utilisateur a retirés, chacun avec la personne d'où il l'a retiré.
+    fn refusals(&self) -> Result<HashSet<(FaceId, PersonId)>>;
+    /// Visages de `person`, confirmés ou non par l'utilisateur.
+    fn person_faces(&self, person: PersonId) -> Result<Vec<Placed>>;
+    /// Dit que ces visages sont bien ceux de leur personne : des exemples sûrs.
+    fn confirm_faces(&mut self, faces: &[FaceId]) -> Result<()>;
     /// Visages que l'utilisateur a retirés d'une personne, avec celle-ci.
     fn refused_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
     /// Dit que `other` n'est pas `person` : chacun de ses visages devient un

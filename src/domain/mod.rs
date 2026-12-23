@@ -4,6 +4,7 @@
 pub mod age;
 pub mod avatar;
 pub mod calendar;
+pub mod check;
 pub mod cutout;
 pub mod edit;
 pub mod faces;

@@ -63,6 +63,14 @@ impl Gallery {
         if self.confirm_key(&event.keystroke.key, cx) {
             return;
         }
+        // La grille est couverte : ses touches agiraient sur des photos cachées.
+        if self.on_face_screen() {
+            if event.keystroke.key == "escape" {
+                self.close_face_screen(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let (columns, last) = (self.grid.layout.0.max(1), self.ids.len().saturating_sub(1));
         let cursor = self.grid.cursor;
         let modifiers = event.keystroke.modifiers;

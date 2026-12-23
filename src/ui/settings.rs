@@ -140,6 +140,7 @@ impl Gallery {
             let label = root.display().to_string();
             let removed = cx.background_spawn(async move { library.remove_root(&root) }).await;
             this.update(cx, |this, cx| {
+                this.close_face_screen(cx);
                 this.people.selected = None;
                 this.search.results = None;
                 let note = removed
@@ -169,6 +170,7 @@ impl Gallery {
         cx.notify();
         let library = self.library.clone();
         Self::background(cx, move || library.reset_faces(), |this, reset, cx| {
+            this.close_face_screen(cx);
             this.people.selected = None;
             this.people.name.text.clear();
             this.people.lookalikes.clear();

@@ -3,10 +3,22 @@
 use super::{FaceReport, Library, Reviewed};
 use crate::domain::faces::{self, Groups};
 use crate::domain::ports::Catalog;
-use crate::domain::{MediaId, PersonId};
+use crate::domain::{FaceId, MediaId, PersonId, Picture, check};
 use anyhow::{Context as _, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
+
+/// Côté auquel la photo est lue pour la vue élargie autour d'un visage.
+const SURROUNDINGS_SIDE: u32 = 2560;
+
+/// Visage que personne n'a nommé.
+#[derive(Clone)]
+pub struct UnnamedFace {
+    pub id: FaceId,
+    pub media: MediaId,
+    /// Prénom de la personne qui lui ressemble le plus, si elle est assez proche.
+    pub likely: Option<String>,
+}
 
 impl Library {
     /// Enregistre et nomme un visage que l'utilisateur a entouré à la main
@@ -30,7 +42,7 @@ impl Library {
 
     /// Donne un nom au visage `face`. Les groupes d'inconnus qui lui
     /// ressemblent nettement le rejoindront au prochain [`Self::review`].
-    pub fn name_face(&self, face: crate::domain::FaceId, name: &str) -> Result<()> {
+    pub fn name_face(&self, face: FaceId, name: &str) -> Result<()> {
         self.catalog()?.name_face(face, name)?;
         self.merge_due.store(true, Relaxed);
         Ok(())
@@ -48,8 +60,66 @@ impl Library {
         Ok(faces.len())
     }
 
-    pub fn detach_face(&self, face: crate::domain::FaceId) -> Result<()> {
+    pub fn detach_face(&self, face: FaceId) -> Result<()> {
         self.catalog()?.detach_face(face)
+    }
+
+    /// Visages sans nom et le prénom qui leur va le mieux, s'il y en a un :
+    /// les plus ressemblants d'abord.
+    pub fn unnamed_faces(&self) -> Result<Vec<UnnamedFace>> {
+        let catalog = self.catalog()?;
+        let names: HashMap<PersonId, String> =
+            catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
+        let named = Groups::new(catalog.assigned_faces(false)?.into_iter().filter(|(person, _)| names.contains_key(person)));
+        let faces = catalog.unnamed_faces()?;
+        let mut likely: Vec<_> = named.likely(&faces, &catalog.refusals()?).into_iter().zip(&faces).collect();
+        let score = |likely: &Option<(PersonId, f32)>| likely.map_or(f32::MIN, |(_, score)| score);
+        likely.sort_by(|(a, _), (b, _)| score(b).total_cmp(&score(a)));
+        Ok(likely
+            .into_iter()
+            .map(|(likely, (id, face))| UnnamedFace {
+                id: *id,
+                media: face.media,
+                likely: likely.and_then(|(person, _)| names.get(&person).cloned()),
+            })
+            .collect())
+    }
+
+    /// Donne ce visage, et lui seul, à la personne `name`. Les
+    /// groupes d'inconnus qui lui ressemblent nettement la rejoindront au
+    /// prochain [`Self::review`].
+    pub fn give_face(&self, face: FaceId, name: &str) -> Result<()> {
+        self.catalog()?.give_face(face, name)?;
+        self.merge_due.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Visages de `person` que l'utilisateur n'a pas confirmés, les plus
+    /// douteux d'abord, et le nombre de ceux qu'il a confirmés.
+    pub fn faces_to_check(&self, person: PersonId) -> Result<(Vec<(FaceId, MediaId)>, usize)> {
+        let faces = self.catalog()?.person_faces(person)?;
+        let confirmed = faces.iter().filter(|placed| placed.confirmed).count();
+        Ok((check::doubtful_first(&faces), confirmed))
+    }
+
+    /// Ce que l'utilisateur a dit d'une page de visages : `right` sont bien
+    /// ceux de leur personne, `wrong` la quittent.
+    pub fn check_faces(&self, right: &[FaceId], wrong: &[FaceId]) -> Result<()> {
+        let mut catalog = self.catalog()?;
+        catalog.confirm_faces(right)?;
+        wrong.iter().try_for_each(|face| catalog.detach_face(*face))
+    }
+
+    /// La photo `media` autour du visage `face`, et le cadre du visage dans cette vue.
+    pub fn face_surroundings(&self, face: FaceId, media: MediaId) -> Result<(Picture, [f32; 4])> {
+        let tags = self.catalog()?.faces_in(media)?;
+        let tag = tags.iter().find(|tag| tag.id == face).context("ce visage n'a plus de cadre")?;
+        Ok(check::surroundings(&self.picture(media, SURROUNDINGS_SIDE)?, tag.bounds))
+    }
+
+    /// Retire le cadre du visage `face` : erreur de détection, ou cadre en double.
+    pub fn discard_face(&self, face: FaceId) -> Result<()> {
+        self.catalog()?.discard_face(face)
     }
 
     /// Réexamine les personnes que l'utilisateur a corrigées et fond dans
@@ -79,7 +149,7 @@ impl Library {
     /// la plus à la moins ressemblante à `face` avec leur ressemblance, puis
     /// les autres, les plus photographiées d'abord. Sans `face` (cadre tracé
     /// à la main, pas encore lu), seulement ce dernier ordre.
-    pub fn likely_names(&self, face: Option<crate::domain::FaceId>) -> Result<Vec<(String, Option<f32>)>> {
+    pub fn likely_names(&self, face: Option<FaceId>) -> Result<Vec<(String, Option<f32>)>> {
         let catalog = self.catalog()?;
         let mut named: Vec<(PersonId, String)> =
             catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();

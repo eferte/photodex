@@ -2,7 +2,7 @@
 
 use super::imaging::{decode_turned, fit_within, working_of};
 use super::onnx::{Threads, open_session};
-use crate::domain::faces::overlap;
+use crate::domain::faces::{overlap, same_spot};
 use crate::domain::ports::{Analyzer, FaceReader};
 use crate::domain::{Face, Finding, Media, MediaKind, Picture};
 use anyhow::{Context as _, Result, anyhow};
@@ -290,7 +290,7 @@ fn suppress_overlaps(mut found: Vec<Detection>) -> Vec<Detection> {
     found.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Detection> = Vec::new();
     for candidate in found {
-        if kept.iter().all(|k| overlap(&k.rect, &candidate.rect) <= MAX_OVERLAP) {
+        if kept.iter().all(|k| !same_spot(&k.rect, &candidate.rect, MAX_OVERLAP)) {
             kept.push(candidate);
         }
     }

@@ -128,6 +128,11 @@ struct People {
     corrected: Option<(Instant, Instant)>,
     /// Vrai pendant qu'un réexamen tourne.
     reviewing: bool,
+    /// Vérification des visages d'une personne, quand elle est ouverte.
+    check: Option<people::check::FaceCheck>,
+    /// Écran des visages sans nom, quand il est ouvert.
+    unnamed: Option<people::unnamed::Unnamed>,
+    closer: people::closer::Closer,
 }
 
 struct Search {
@@ -228,6 +233,9 @@ impl Gallery {
                 scroll: ScrollHandle::new(),
                 corrected: None,
                 reviewing: false,
+                check: None,
+                unnamed: None,
+                closer: people::closer::Closer::default(),
             },
             search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
             picks: Picks { picked: HashSet::new(), anchor: None, confirm_trash: None },
@@ -357,6 +365,7 @@ impl Gallery {
     /// Lance la recherche en arrière-plan ; une requête vide revient à tout afficher.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.input.text.trim().to_string();
+        self.close_face_screen(cx);
         self.search.run += 1;
         self.search.searching = !query.is_empty();
         self.scope = scope::Scope::All;
@@ -690,6 +699,8 @@ impl Render for Gallery {
                     .children(self.render_empty(cx))
                     .children(self.render_searching())
                     .children(self.render_preview(cx))
+                    .children(self.render_face_check(cx))
+                    .children(self.render_unnamed(window, cx))
                     .children(self.render_making()),
             ).children(self.render_timeline(cx).map(|months| scroll::barred(months, &self.timeline.months_scroll))))
             .children(self.render_enlarged(window))

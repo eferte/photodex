@@ -244,6 +244,27 @@ impl Viewer {
     }
 }
 
+/// Bouton rouge de la barre de nommage : une ligne, à sa taille, avec bord et survol.
+fn refusal(id: &'static str, label: String) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .border_2()
+        .border_color(rgb(0xc05050))
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .bg(rgb(0x7a2626))
+        .hover(|style| style.bg(rgb(0xa03434)))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .child(format!("✕ {label}"))
+}
+
 /// Position de la souris dans la zone d'affichage (sous l'en-tête).
 fn stage_point(position: Point<Pixels>) -> (f32, f32) {
     (f32::from(position.x), f32::from(position.y) - HEADER)
@@ -813,24 +834,8 @@ impl Gallery {
             .into_iter()
             .enumerate()
             .map(|(index, (name, score))| {
-                div()
-                    .id(("name-choice", index))
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(self.viewer.name_choice == Some(index), |row| row.bg(rgb(0x2f4f7f)))
-                    .hover(|style| style.bg(rgb(0x3a3a3a)))
-                    .role(gpui::Role::ListBoxOption)
-                    .aria_label(name.clone())
+                super::people::closer::name_option(index, name, score, self.viewer.name_choice == Some(index))
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_name(index, window, cx)))
-                    .child(name)
-                    .children(score.map(|score| {
-                        div().text_xs().text_color(rgb(0x909090)).child(format!("{:.0} %", score.max(0.0) * 100.0))
-                    }))
             })
             .collect();
         // Dessinée en dernier, pour passer devant la photo ; elle arrête les
@@ -882,27 +887,12 @@ impl Gallery {
                         .children(choices),
                 )
             .children(named.map(|name| {
-                // Un vrai bouton : une ligne, à sa taille, avec bord et survol.
-                div()
-                    .id("not-them")
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .border_2()
-                    .border_color(rgb(0xc05050))
-                    .tab_index(0)
-                    .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("Ce n'est pas {name}"))
-                    .bg(rgb(0x7a2626))
-                    .hover(|style| style.bg(rgb(0xa03434)))
-                    .cursor_pointer()
-                    .whitespace_nowrap()
-                    .child(format!("✕ Ce n'est pas {name}"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.detach_named_face(window, cx);
-                    }))
+                refusal("not-them", format!("Ce n'est pas {name}"))
+                    .on_click(cx.listener(|this, _, window, cx| this.detach_named_face(window, cx)))
+            }))
+            .children(matches!(self.viewer.naming, Some(Naming::Known(_))).then(|| {
+                refusal("no-face", "Supprimer ce cadre".to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.discard_named_face(window, cx)))
             }))
         });
         let header = div()
