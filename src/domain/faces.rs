@@ -12,6 +12,9 @@ const SUPPORT: usize = 3;
 /// Exigence supplémentaire par appui manquant, quand la personne a moins de
 /// [`SUPPORT`] visages : un seul visage ressemblant ne prouve pas grand-chose.
 const LONE_PENALTY: f32 = 0.05;
+/// Ce que doit valoir un visage face aux exemples d'une personne pour que son
+/// prénom soit proposé, sans y rattacher le visage.
+pub(super) const OFFERED: f32 = 0.55;
 /// Similarité entre deux visages moyens au-delà de laquelle deux groupes sont
 /// fusionnés d'office.
 pub const SAME_GROUP: f32 = 0.8;
@@ -93,6 +96,9 @@ pub struct KnownFace {
     pub embedding: Vec<f32>,
     /// Vrai si l'utilisateur a retiré ce visage d'une personne.
     pub refused: bool,
+    /// Vrai si un réexamen l'a rangé là, à la suite d'un autre : il ne sert
+    /// pas d'exemple tant que l'utilisateur ne l'a pas confirmé.
+    pub followed: bool,
 }
 
 /// Ressemblance de `face` avec le visage connu `known`, comptée avec
@@ -106,7 +112,7 @@ struct Group {
     /// Somme des empreintes du groupe ; sa direction est le « visage moyen ».
     sum: Vec<f32>,
     count: usize,
-    /// Nombre de ses visages que l'utilisateur a retirés d'une personne.
+    /// Nombre de ses visages retirés d'une personne, ou qui les ont suivis.
     refused: usize,
 }
 
@@ -118,7 +124,8 @@ impl Group {
     }
 
     /// Ressemblance exigée en plus de ce groupe pour le proposer ou le
-    /// fondre ailleurs : il est fait pour moitié au moins de visages refusés.
+    /// fondre ailleurs : il est fait pour moitié au
+    /// moins de visages refusés ou de leurs suiveurs.
     fn doubt(&self) -> f32 {
         if 2 * self.refused >= self.count { REFUSED_DOUBT } else { 0.0 }
     }
@@ -131,6 +138,8 @@ pub struct Groups {
     index: HashMap<PersonId, usize>,
     /// Tous les visages rattachés, avec l'indice de leur groupe.
     faces: Vec<(usize, KnownFace)>,
+    /// Pour chaque personne, les visages que l'utilisateur en a retirés.
+    mistakes: HashMap<PersonId, Vec<KnownFace>>,
 }
 
 impl Groups {
@@ -142,28 +151,43 @@ impl Groups {
         this
     }
 
+    /// Tient compte des visages retirés de chaque personne : un visage qui
+    /// leur ressemble plus qu'à la personne ne lui est ni rattaché, ni proposé.
+    pub fn knowing_mistakes(mut self, refused: impl IntoIterator<Item = (PersonId, KnownFace)>) -> Self {
+        for (person, face) in refused {
+            self.mistakes.entry(person).or_default().push(face);
+        }
+        self
+    }
+
     /// Personne à laquelle rattacher `face`, s'il y en a une d'assez sûre.
-    ///
-    /// On compare le visage à chaque visage connu, pas à un « visage moyen » :
-    /// une moyenne de visages flous finit par ressembler à tout le monde. Une
-    /// personne est retenue si ses [`SUPPORT`] visages les plus ressemblants
-    /// le sont assez en moyenne. Elle est écartée si elle figure déjà sur la
-    /// même photo : personne n'apparaît deux fois sur une image.
     pub fn closest(&self, face: &KnownFace) -> Option<PersonId> {
-        let scores: Vec<f32> = self
+        let sure = self.scores(face).into_iter().filter(|(_, score)| *score >= SAME_PERSON);
+        sure.max_by(|a, b| a.1.total_cmp(&b.1)).map(|(person, _)| person)
+    }
+
+    /// Personnes que `face` pourrait être, avec ce qu'il vaut face à chacune.
+    ///
+    /// On compare le visage à chaque exemple, pas à un « visage moyen » : une
+    /// moyenne de visages flous finit par ressembler à tout le monde. Sont
+    /// écartées les personnes déjà sur la même photo, car personne n'apparaît
+    /// deux fois sur une image, et celles dont un visage retiré lui ressemble
+    /// plus qu'elles.
+    pub(super) fn scores(&self, face: &KnownFace) -> Vec<(PersonId, f32)> {
+        let likenesses: Vec<f32> = self
             .faces
             .par_iter()
-            .map(|(_, known)| likeness(known, face))
+            .map(|(_, known)| if known.followed { f32::MIN } else { likeness(known, face) })
             .collect();
         // Par groupe : les meilleures ressemblances, en ordre décroissant.
         let mut best = vec![[f32::MIN; SUPPORT]; self.groups.len()];
         let mut on_same_photo = vec![false; self.groups.len()];
-        for ((group, known), score) in self.faces.iter().zip(scores) {
+        for ((group, known), likeness) in self.faces.iter().zip(likenesses) {
             on_same_photo[*group] |= known.media == face.media;
             let top = &mut best[*group];
-            if let Some(rank) = top.iter().position(|kept| score > *kept) {
+            if let Some(rank) = top.iter().position(|kept| likeness > *kept) {
                 top[rank..].rotate_right(1);
-                top[rank] = score;
+                top[rank] = likeness;
             }
         }
         self.groups
@@ -171,14 +195,28 @@ impl Groups {
             .zip(best)
             .zip(on_same_photo)
             .filter(|(_, on_same_photo)| !on_same_photo)
-            .map(|((group, top), _)| {
-                let support = group.count.min(SUPPORT);
-                let mean = top[..support].iter().sum::<f32>() / support as f32;
-                (group.person, mean - LONE_PENALTY * (SUPPORT - support) as f32)
+            .filter_map(|((group, top), _)| {
+                let found = top.iter().take_while(|likeness| **likeness > f32::MIN).count();
+                Some((group.person, worth(&top[..found])?))
             })
-            .filter(|(_, score)| *score >= SAME_PERSON)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(person, _)| person)
+            .filter(|(person, score)| !self.mistaken(*person, face, *score))
+            .collect()
+    }
+
+    /// Vrai si un visage retiré de `person` ressemble à `face` au moins autant que `score`.
+    fn mistaken(&self, person: PersonId, face: &KnownFace, score: f32) -> bool {
+        let mistakes = self.mistakes.get(&person).into_iter().flatten();
+        mistakes.into_iter().any(|gone| similarity(&gone.embedding, &face.embedding) >= score)
+    }
+
+    /// Vrai si `person` a de quoi appuyer pleinement un rattachement.
+    pub(super) fn well_known(&self, person: PersonId) -> bool {
+        self.index.get(&person).is_some_and(|i| self.groups[*i].count >= SUPPORT)
+    }
+
+    /// Visage moyen de `person`, normalisé.
+    pub(super) fn average(&self, person: PersonId) -> Option<Vec<f32>> {
+        Some(self.groups[*self.index.get(&person)?].centroid())
     }
 
     pub fn add(&mut self, person: PersonId, face: KnownFace) {
@@ -186,12 +224,12 @@ impl Groups {
             Some(&i) => {
                 self.groups[i].sum.iter_mut().zip(&face.embedding).for_each(|(s, e)| *s += e);
                 self.groups[i].count += 1;
-                self.groups[i].refused += usize::from(face.refused);
+                self.groups[i].refused += usize::from(face.refused || face.followed);
                 i
             }
             None => {
                 self.index.insert(person, self.groups.len());
-                self.groups.push(Group { person, sum: face.embedding.clone(), count: 1, refused: usize::from(face.refused) });
+                self.groups.push(Group { person, sum: face.embedding.clone(), count: 1, refused: usize::from(face.refused || face.followed) });
                 self.groups.len() - 1
             }
         };
@@ -296,27 +334,17 @@ impl Groups {
         ranked
     }
 
-    /// Pour chaque visage de `faces`, la personne dont le visage moyen lui
-    /// ressemble le plus, avec cette ressemblance, si elle suffit pour poser la
-    /// question. Sont écartées celles qui figurent déjà sur la même photo et
-    /// celles d'où l'utilisateur a retiré ce visage (`refused`).
+    /// Pour chaque visage de `faces`, la personne qui lui ressemble le plus,
+    /// avec ce qu'il vaut face à elle, si cela suffit pour poser la question.
+    /// Sont écartées celles d'où l'utilisateur a retiré ce visage (`refused`).
     pub fn likely(&self, faces: &[(FaceId, KnownFace)], refused: &HashSet<(FaceId, PersonId)>) -> Vec<Option<(PersonId, f32)>> {
-        let centroids: Vec<Vec<f32>> = self.groups.iter().map(Group::centroid).collect();
-        let mut photos: Vec<HashSet<MediaId>> = vec![HashSet::new(); self.groups.len()];
-        for (group, face) in &self.faces {
-            photos[*group].insert(face.media);
-        }
         faces
             .par_iter()
             .map(|(id, face)| {
                 let doubt = if face.refused { REFUSED_DOUBT } else { 0.0 };
-                self.groups
-                    .iter()
-                    .zip(&centroids)
-                    .zip(&photos)
-                    .filter(|((group, _), photos)| !photos.contains(&face.media) && !refused.contains(&(*id, group.person)))
-                    .map(|((group, centroid), _)| (group.person, similarity(centroid, &face.embedding) - doubt))
-                    .filter(|(_, score)| *score >= MAYBE_SAME)
+                self.scores(face)
+                    .into_iter()
+                    .filter(|(person, score)| score - doubt >= OFFERED && !refused.contains(&(*id, *person)))
                     .max_by(|a, b| a.1.total_cmp(&b.1))
             })
             .collect()
@@ -361,13 +389,6 @@ impl Groups {
     }
 }
 
-/// Avance minimale d'une autre personne sur celle où le visage est rangé pour
-/// qu'il change de personne lors d'un réexamen.
-const CLEARLY_OTHER: f32 = 0.1;
-/// Ressemblance retirée, au réexamen, à l'appui de visages que l'utilisateur
-/// n'a pas confirmés : il faut 0,65 pour les rejoindre, contre 0,6.
-const UNSEEN_DOUBT: f32 = 0.05;
-
 /// Visage rangé chez une personne.
 pub struct Placed {
     pub id: FaceId,
@@ -376,6 +397,8 @@ pub struct Placed {
     pub confirmed: bool,
     /// Vrai si l'utilisateur ne sait pas dire qui c'est : ni exemple, ni erreur.
     pub unsure: bool,
+    /// Vrai si l'utilisateur a refusé de le voir partir lors d'un réexamen.
+    pub kept: bool,
 }
 
 /// Où en est un visage : sa personne, et ce que l'utilisateur en a dit.
@@ -398,94 +421,19 @@ pub struct FaceState {
     pub refusals: Vec<(PersonId, bool)>,
 }
 
-/// Personne où sont partis des visages que l'utilisateur a retirés d'une autre.
-pub struct Rival {
-    pub person: PersonId,
-    pub name: Option<String>,
-    pub faces: Vec<Placed>,
+/// Ce que vaut `face` face aux visages `known` d'une personne ; `None` s'il n'y en a aucun.
+pub(super) fn score(face: &KnownFace, known: &[&KnownFace]) -> Option<f32> {
+    let mut likenesses: Vec<f32> = known.iter().map(|other| likeness(other, face)).collect();
+    likenesses.sort_by(|a, b| b.total_cmp(a));
+    likenesses.truncate(SUPPORT);
+    worth(&likenesses)
 }
 
-/// Personne à réexaminer après des corrections de l'utilisateur.
-pub struct Review {
-    pub name: Option<String>,
-    /// Change à chaque nouvelle correction.
-    pub stamp: i64,
-    pub faces: Vec<Placed>,
-    pub rivals: Vec<Rival>,
-}
-
-impl Review {
-    /// Visages à déplacer, avec leur nouvelle personne : ceux qui ressemblent
-    /// nettement plus aux visages d'une rivale qu'aux visages confirmés de la
-    /// personne. Chez la rivale, les visages confirmés comptent pleinement ;
-    /// les autres comptent avec [`UNSEEN_DOUBT`] de ressemblance en moins, et
-    /// [`REFUSED_DOUBT`] de plus si la rivale n'est connue que par des visages
-    /// refusés ailleurs : ceux qui les ont suivis en attireraient d'autres. Les
-    /// visages confirmés restent où l'utilisateur les a mis, et un visage
-    /// déplacé ici reste non confirmé.
-    pub fn moves(&self) -> Vec<(FaceId, PersonId)> {
-        let own: Vec<&KnownFace> = examples(&self.faces);
-        let rivals: Vec<(&Rival, Vec<&KnownFace>, Vec<&KnownFace>)> = self
-            .rivals
-            .iter()
-            .map(|rival| (rival, examples(&rival.faces), rival.faces.iter().map(|placed| &placed.face).collect()))
-            .collect();
-        let mut on_photo: HashSet<(PersonId, MediaId)> = self
-            .rivals
-            .iter()
-            .flat_map(|rival| rival.faces.iter().map(|placed| (rival.person, placed.face.media)))
-            .collect();
-        let unsure: Vec<&Placed> = self.faces.iter().filter(|placed| !placed.confirmed).collect();
-        // Pour chaque visage, les rivales qu'il pourrait rejoindre ; le calcul est réparti sur les cœurs.
-        let likely: Vec<Vec<(PersonId, f32)>> = unsure
-            .par_iter()
-            .map(|placed| {
-                let stay = support(&placed.face, &own).map_or(0.0, |(mean, _)| mean);
-                rivals
-                    .iter()
-                    .filter_map(|(rival, sure, all)| {
-                        let seen = score(&placed.face, sure);
-                        let doubt = if sure.iter().all(|known| known.refused) { UNSEEN_DOUBT + REFUSED_DOUBT } else { UNSEEN_DOUBT };
-                        let unseen = score(&placed.face, all).map(|score| score - doubt);
-                        Some((rival.person, seen.into_iter().chain(unseen).max_by(f32::total_cmp)?))
-                    })
-                    .filter(|(_, score)| *score >= SAME_PERSON && *score - stay >= CLEARLY_OTHER)
-                    .collect()
-            })
-            .collect();
-        let mut moves = Vec::new();
-        for (placed, likely) in unsure.into_iter().zip(likely) {
-            let best = likely
-                .into_iter()
-                .filter(|(person, _)| !on_photo.contains(&(*person, placed.face.media)))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((person, _)) = best {
-                on_photo.insert((person, placed.face.media));
-                moves.push((placed.id, person));
-            }
-        }
-        moves
-    }
-}
-
-fn examples(faces: &[Placed]) -> Vec<&KnownFace> {
-    faces.iter().filter(|placed| placed.confirmed).map(|placed| &placed.face).collect()
-}
-
-/// Moyenne des [`SUPPORT`] meilleures ressemblances de `face` avec `known`, et
-/// nombre de visages qui l'appuient ; `None` sans aucun visage.
-fn support(face: &KnownFace, known: &[&KnownFace]) -> Option<(f32, usize)> {
-    let mut scores: Vec<f32> = known.iter().map(|other| likeness(other, face)).collect();
-    scores.sort_by(|a, b| b.total_cmp(a));
-    scores.truncate(SUPPORT);
-    (!scores.is_empty()).then(|| (scores.iter().sum::<f32>() / scores.len() as f32, scores.len()))
-}
-
-/// Ce que vaut `face` face aux visages `known` d'une personne, comme au
-/// rattachement : moins il y a d'appuis, plus il faut de ressemblance.
-fn score(face: &KnownFace, known: &[&KnownFace]) -> Option<f32> {
-    let (mean, count) = support(face, known)?;
-    Some(mean - LONE_PENALTY * (SUPPORT - count) as f32)
+/// Moyenne de `best`, les [`SUPPORT`] meilleures ressemblances au plus : moins
+/// il y a d'appuis, plus il en faut.
+fn worth(best: &[f32]) -> Option<f32> {
+    let mean = || best.iter().sum::<f32>() / best.len() as f32;
+    (!best.is_empty()).then(|| mean() - LONE_PENALTY * (SUPPORT - best.len()) as f32)
 }
 
 /// Mesure des seuils sur les corrections de l'utilisateur : le score de chaque
@@ -561,7 +509,7 @@ mod tests {
     fn face(embedding: [f32; 2]) -> KnownFace {
         static NEXT_MEDIA: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
         let media = NEXT_MEDIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        KnownFace { media, embedding: embedding.to_vec(), refused: false }
+        KnownFace { media, embedding: embedding.to_vec(), refused: false, followed: false }
     }
 
     fn refused(embedding: [f32; 2]) -> KnownFace {
@@ -591,7 +539,7 @@ mod tests {
     #[test]
     fn nobody_appears_twice_on_a_photo() {
         let mut groups = groups([(1, [1.0, 0.0])]);
-        let twin = KnownFace { media: 9_000, embedding: vec![1.0, 0.0], refused: false };
+        let twin = KnownFace { media: 9_000, embedding: vec![1.0, 0.0], refused: false, followed: false };
         groups.add(1, twin.clone());
         assert_eq!(groups.closest(&twin), None);
     }
@@ -613,57 +561,13 @@ mod tests {
         assert_eq!(groups.merges(&HashSet::from([3]), &[(1, 2)]), vec![(4, 3)]);
         // Deux groupes vus sur la même photo sont deux personnes différentes.
         let together = [(1, [1.0, 0.0]), (2, [1.0, 0.0])]
-            .map(|(person, embedding)| (person, KnownFace { media: 7_000, embedding: embedding.to_vec(), refused: false }));
+            .map(|(person, embedding)| (person, KnownFace { media: 7_000, embedding: embedding.to_vec(), refused: false, followed: false }));
         assert_eq!(Groups::new(together).merges(&HashSet::new(), &[]), vec![]);
         // 3 et 4 tous deux nommés : pas de fusion entre eux.
         assert_eq!(groups.merges(&HashSet::from([1, 2, 3, 4]), &[]), vec![]);
     }
 
-    /// Visages non confirmés d'empreintes `unsure`, numérotés à partir de 1,
-    /// puis visages confirmés d'empreintes `sure`.
-    fn placed(unsure: &[[f32; 2]], sure: &[[f32; 2]]) -> Vec<Placed> {
-        let all = unsure.iter().map(|e| (e, false)).chain(sure.iter().map(|e| (e, true)));
-        all.enumerate().map(|(i, (embedding, confirmed))| Placed { id: i as FaceId + 1, face: face(*embedding), confirmed, unsure: false }).collect()
-    }
-
-    fn review(faces: Vec<Placed>, rival: Vec<Placed>) -> Review {
-        let rivals = vec![Rival { person: 2, name: None, faces: rival }];
-        Review { name: None, stamp: 0, faces, rivals }
-    }
-
     const ZOE: [f32; 2] = [0.0, 1.0];
-
-    #[test]
-    fn lookalikes_of_a_corrected_face_follow_it() {
-        // Le premier ressemble à Zoé, le second non.
-        let paulette = placed(&[[0.6, 0.8], [1.0, 0.0]], &[]);
-        assert_eq!(review(paulette, placed(&[], &[ZOE])).moves(), vec![(1, 2)]);
-    }
-
-    #[test]
-    fn a_single_example_asks_for_more_resemblance() {
-        let close = [0.76, 0.65];
-        assert_eq!(review(placed(&[close], &[]), placed(&[], &[ZOE])).moves(), vec![]);
-        assert_eq!(review(placed(&[close], &[]), placed(&[], &[ZOE, ZOE, ZOE])).moves(), vec![(1, 2)]);
-    }
-
-    #[test]
-    fn the_faces_already_with_a_rival_count_with_more_doubt() {
-        // Zoé n'a qu'un visage confirmé, loin du visage examiné, mais trois
-        // autres visages rangés chez elle.
-        let far = [1.0, 0.0];
-        let with_zoe = |unsure: [f32; 2]| placed(&[unsure, unsure, unsure], &[far]);
-        let at = |cos: f32| [(1.0 - cos * cos).sqrt(), cos];
-        assert_eq!(review(placed(&[ZOE], &[]), with_zoe(at(0.7))).moves(), vec![(1, 2)]);
-        assert_eq!(review(placed(&[ZOE], &[]), with_zoe(at(0.62))).moves(), vec![]);
-    }
-
-    #[test]
-    fn confirmed_faces_stay_and_hold_back_those_like_them() {
-        // Le visage confirmé reste ; l'autre ressemble autant à Paulette qu'à Zoé.
-        let paulette = placed(&[[0.6, 0.8]], &[[0.6, 0.8], ZOE]);
-        assert_eq!(review(paulette, placed(&[], &[ZOE, ZOE, ZOE])).moves(), vec![]);
-    }
 
     #[test]
     fn corrections_measure_the_thresholds() {
@@ -683,7 +587,7 @@ mod tests {
         let mut groups = groups([(1, [1.0, 0.0]), (2, [0.6, 0.8]), (3, [0.0, 1.0])]);
         let asked = face([0.0, 1.0]);
         // Un visage de la même photo ne compte pas, même identique.
-        groups.add(1, KnownFace { media: asked.media, embedding: vec![0.0, 1.0], refused: false });
+        groups.add(1, KnownFace { media: asked.media, embedding: vec![0.0, 1.0], refused: false, followed: false });
         let ranked: Vec<PersonId> = groups.ranked(&asked).into_iter().map(|(person, _)| person).collect();
         assert_eq!(ranked, [3, 2, 1]);
     }
@@ -694,16 +598,6 @@ mod tests {
         let nearest = groups.nearest(&HashSet::from([1, 2, 3]), 2);
         let pairs: Vec<(PersonId, PersonId)> = nearest.iter().map(|(a, b, _)| (*a, *b)).collect();
         assert_eq!(pairs, [(1, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn a_review_puts_nobody_twice_on_a_photo() {
-        let mut paulette = placed(&[ZOE, ZOE, ZOE], &[]);
-        let zoe = placed(&[], &[ZOE]);
-        // Le premier est sur une photo où Zoé figure déjà ; les deux autres partagent une photo.
-        paulette[0].face.media = zoe[0].face.media;
-        paulette[2].face.media = paulette[1].face.media;
-        assert_eq!(review(paulette, zoe).moves(), vec![(2, 2)]);
     }
 
     #[test]
@@ -736,32 +630,35 @@ mod tests {
         let none = HashSet::new();
         let likely = |face: KnownFace, refused: &HashSet<(FaceId, PersonId)>| named.likely(&[(7, face)], refused)[0].map(|(person, _)| person);
         assert_eq!(likely(face([0.9, 0.436]), &none), Some(1));
-        // Retiré de 1, il n'y est plus proposé ; 2 lui ressemble à 0,436 : trop peu pour un visage refusé.
-        assert_eq!(likely(face([0.9, 0.436]), &HashSet::from([(7, 1)])), Some(2));
-        assert_eq!(likely(refused([0.9, 0.436]), &HashSet::from([(7, 1)])), None);
+        // Retiré de 1, il n'y est plus proposé ; 2 lui ressemble trop peu.
+        assert_eq!(likely(face([0.9, 0.436]), &HashSet::from([(7, 1)])), None);
+        // Avec un seul exemple, il faut 0,65 de ressemblance, et 0,75 pour un visage refusé.
+        assert_eq!(likely(face([0.714, 0.7]), &HashSet::from([(7, 1)])), Some(2));
+        assert_eq!(likely(refused([0.714, 0.7]), &HashSet::from([(7, 1)])), None);
         // Déjà sur la même photo que 1.
         let beside = KnownFace { media: named.faces[0].1.media, ..face([0.95, 0.312]) };
         assert_eq!(likely(beside, &none), None);
     }
 
     #[test]
-    fn fewer_faces_follow_a_refused_one() {
-        // Zoé n'a qu'un visage sûr : à 0,75 de ressemblance, l'autre visage le suit.
-        let close = [0.661, 0.75];
-        assert_eq!(review(placed(&[close], &[]), placed(&[], &[ZOE])).moves(), vec![(1, 2)]);
-        // Ce visage sûr a été retiré de Paulette : il en faut davantage.
-        let mut zoe = placed(&[], &[ZOE]);
-        zoe[0].face.refused = true;
-        assert_eq!(review(placed(&[close], &[]), zoe).moves(), vec![]);
-        // Ceux qui ont suivi un visage refusé n'en attirent pas d'autres à la légère.
-        let followed = |refused: bool| {
-            let mut zoe = placed(&[ZOE, ZOE, ZOE], &[[-1.0, 0.0]]);
-            zoe[3].face.refused = refused;
-            zoe
-        };
-        let alike = [0.714, 0.7];
-        assert_eq!(review(placed(&[alike], &[]), followed(false)).moves(), vec![(1, 2)]);
-        assert_eq!(review(placed(&[alike], &[]), followed(true)).moves(), vec![]);
+    fn a_known_mistake_keeps_its_lookalikes_away() {
+        let paulette = [1.0, 0.0];
+        let known = || groups([(1, paulette), (1, paulette), (1, paulette)]);
+        let (new, asked) = ([0.8, 0.6], |groups: &Groups, new| groups.likely(&[(7, face(new))], &HashSet::new())[0].is_some());
+        assert_eq!(known().closest(&face(new)), Some(1));
+        // Un visage retiré de Paulette lui ressemble davantage : ni rattaché, ni proposé.
+        let warned = known().knowing_mistakes([(1, refused([0.6, 0.8]))]);
+        assert_eq!(warned.closest(&face(new)), None);
+        assert!(asked(&known(), new) && !asked(&warned, new));
+        // Un visage bien plus proche d'elle que de l'erreur la rejoint toujours.
+        assert_eq!(warned.closest(&face([0.99, 0.141])), Some(1));
+    }
+
+    #[test]
+    fn a_follower_is_no_example() {
+        let follower = KnownFace { followed: true, ..face(ZOE) };
+        let groups = Groups::new([(2, face([1.0, 0.0])), (2, follower.clone()), (2, follower.clone()), (2, follower)]);
+        assert_eq!(groups.closest(&face(ZOE)), None);
     }
 
     #[test]

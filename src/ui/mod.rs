@@ -694,6 +694,7 @@ impl Render for Gallery {
         root
             .child(self.render_toolbar(window, cx))
             .children(self.render_downloads(cx))
+            .children(self.render_departure(cx))
             .children(self.render_notice(cx))
             .children(self.render_people(window, cx))
             .children(self.render_name_bar(window, cx))

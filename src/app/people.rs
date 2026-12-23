@@ -1,8 +1,9 @@
 //! Visages et personnes : nommer, corriger, regrouper, réexaminer.
 
-use super::{FaceReport, Library, Reviewed};
+use super::{Departure, FaceReport, Library, Reviewed};
 use crate::domain::faces::{self, FaceState, Groups};
 use crate::domain::ports::Catalog;
+use crate::domain::review::Everyone;
 use crate::domain::{FaceId, MediaId, PersonId, Picture, check};
 use anyhow::{Context as _, Result};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,8 @@ pub struct UnnamedFace {
 
 /// Corrections qu'on peut annuler, l'une après l'autre.
 const UNDOABLE: usize = 50;
+/// Visages qu'un réexamen déplace sans demander.
+const MANY: usize = 12;
 
 impl Library {
     /// Fait `work`, qui corrige `faces`, et retient de quoi l'annuler.
@@ -47,8 +50,10 @@ impl Library {
         let mut catalog = self.catalog()?;
         let Some(before) = self.corrections.lock().unwrap().pop() else { return Ok(None) };
         let restored = catalog.restore_faces(&before);
-        if restored.is_err() {
-            self.corrections.lock().unwrap().push(before);
+        match restored {
+            // La question venait peut-être de la correction annulée : la suivante la reposera.
+            Ok(_) => self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear(),
+            Err(_) => self.corrections.lock().unwrap().push(before),
         }
         restored.map(Some)
     }
@@ -111,7 +116,8 @@ impl Library {
         let catalog = self.catalog()?;
         let names: HashMap<PersonId, String> =
             catalog.people(false)?.into_iter().filter_map(|person| Some((person.id, person.name?))).collect();
-        let named = Groups::new(catalog.assigned_faces(false)?.into_iter().filter(|(person, _)| names.contains_key(person)));
+        let named = Groups::new(catalog.assigned_faces(false)?.into_iter().filter(|(person, _)| names.contains_key(person)))
+            .knowing_mistakes(catalog.refused_faces()?);
         let faces = catalog.unnamed_faces()?;
         let mut likely: Vec<_> = named.likely(&faces, &catalog.refusals()?).into_iter().zip(&faces).collect();
         let score = |likely: &Option<(PersonId, f32)>| likely.map_or(f32::MIN, |(_, score)| score);
@@ -233,25 +239,71 @@ impl Library {
         std::mem::take(&mut *self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
+    /// Réexamine les personnes corrigées. Les visages semblables aux erreurs
+    /// partent d'eux-mêmes s'ils sont peu ; au-delà de [`MANY`], leur départ
+    /// attend l'accord de l'utilisateur.
     pub(super) fn review_waiting(&self, catalog: &mut dyn Catalog) -> Result<()> {
         self.review_due.store(false, Relaxed);
-        for person in catalog.reviews_waiting()? {
+        let waiting = catalog.reviews_waiting()?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let (names, refusals) = (catalog.names()?, catalog.refusals()?);
+        let named: HashSet<PersonId> = names.keys().copied().collect();
+        let mut groups = known_people(catalog, false)?;
+        for person in waiting {
             let review = catalog.review_of(person)?;
-            let moves = review.moves();
-            catalog.assign_faces(&moves)?;
-            catalog.finish_review(person, review.stamp)?;
-            let moved: Vec<(Option<String>, usize)> = review
-                .rivals
-                .iter()
-                .map(|rival| (rival.name.clone(), moves.iter().filter(|(_, to)| *to == rival.person).count()))
-                .filter(|(_, count)| *count > 0)
-                .collect();
-            if !moved.is_empty() {
-                let mut reviewed = self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                reviewed.push(Reviewed { name: review.name, moved });
+            let everyone = Everyone { groups: &groups, named: &named, refusals: &refusals };
+            let (mut moves, claimed) = (review.moves(&everyone), review.recognised(&everyone));
+
+            let mut recognised = Vec::new();
+            for (stranger, face, to) in claimed {
+                recognised.extend(catalog.follow_faces(stranger, &[(face, to)])?);
             }
+            self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|departure| departure.from != person);
+            if moves.len() > MANY {
+                let to = arrivals(&moves, &names);
+                let departure = Departure { from: person, name: review.name.clone(), moves: std::mem::take(&mut moves), to };
+                self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(departure);
+            }
+            let moved = catalog.follow_faces(person, &moves)?;
+            catalog.finish_review(person, review.stamp)?;
+            if moved.is_empty() && recognised.is_empty() {
+                continue;
+            }
+            groups = known_people(catalog, false)?;
+            let recognised = arrivals(&recognised, &names).into_iter().filter_map(|(name, count)| Some((name?, count))).collect();
+            let mut reviewed = self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            reviewed.push(Reviewed { name: review.name, moved: arrivals(&moved, &names), recognised });
         }
         Ok(())
+    }
+
+    /// Le plus ancien départ qui attend l'accord de l'utilisateur.
+    pub fn departure_waiting(&self) -> Option<Departure> {
+        self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).first().cloned()
+    }
+
+    /// Répond à `departure` : ses visages partent si `leave`, sinon ils restent
+    /// et ne seront plus redemandés. Ceux que l'utilisateur a confirmés ou
+    /// déplacés entre-temps n'en sont plus. Rend le nombre de visages partis.
+    pub fn answer_departure(&self, departure: &Departure, leave: bool) -> Result<usize> {
+        let mut catalog = self.catalog()?;
+        let still: HashSet<FaceId> =
+            catalog.person_faces(departure.from)?.into_iter().filter(|placed| !placed.confirmed).map(|placed| placed.id).collect();
+        let moves: Vec<(FaceId, PersonId)> = departure.moves.iter().copied().filter(|(face, _)| still.contains(face)).collect();
+        let faces: Vec<FaceId> = moves.iter().map(|(face, _)| *face).collect();
+        let moved = if leave {
+            let before = catalog.face_states(&faces, false)?;
+            let moved = catalog.follow_faces(departure.from, &moves)?.len();
+            self.remember(before);
+            moved
+        } else {
+            catalog.keep_faces(departure.from, &faces)?;
+            0
+        };
+        self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|waiting| waiting.from != departure.from);
+        Ok(moved)
     }
 
     /// Autres groupes de visages qui ressemblent à `person`, du plus au moins
@@ -275,6 +327,22 @@ impl Library {
     }
 }
 
+/// Toutes les personnes et leurs visages, avec les erreurs déjà signalées.
+fn known_people(catalog: &dyn Catalog, with_trashed: bool) -> Result<Groups> {
+    Ok(Groups::new(catalog.assigned_faces(with_trashed)?).knowing_mistakes(catalog.refused_faces()?))
+}
+
+/// Nombre de visages de `moves` par personne d'arrivée, les plus nombreux d'abord.
+fn arrivals(moves: &[(FaceId, PersonId)], names: &HashMap<PersonId, String>) -> Vec<(Option<String>, usize)> {
+    let mut counts: HashMap<PersonId, usize> = HashMap::new();
+    for (_, person) in moves {
+        *counts.entry(*person).or_default() += 1;
+    }
+    let mut counts: Vec<(PersonId, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|(person, count)| (std::cmp::Reverse(*count), *person));
+    counts.into_iter().map(|(person, count)| (names.get(&person).cloned(), count)).collect()
+}
+
 /// Rattache chaque nouveau visage à la personne qui lui ressemble le plus, ou
 /// crée une nouvelle personne.
 pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
@@ -284,7 +352,7 @@ pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
     }
     // Corbeille comprise : un nouveau visage d'une personne écartée la rejoint
     // au lieu d'être proposé à nouveau.
-    let mut groups = Groups::new(catalog.assigned_faces(true)?);
+    let mut groups = known_people(catalog, true)?;
     let mut assignments = Vec::with_capacity(unassigned.len());
     for (id, face) in unassigned {
         let person = match groups.closest(&face) {

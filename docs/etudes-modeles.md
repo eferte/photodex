@@ -137,4 +137,16 @@ La vignette est le visage net le plus proche du visage moyen de la personne (emp
 - **Un visage retiré d'une personne compte avec 0,1 de ressemblance en moins** (`REFUSED_DOUBT`), pour le proposer, le rattacher, ou dire que d'autres lui ressemblent. Ces visages, souvent flous, ressemblent un peu à tout le monde. La valeur 0,1 est un choix, à revoir avec plus de corrections.
 - **Ses suiveurs aussi.** Au réexamen, les visages partis avec un visage refusé servaient d'exemples au passage suivant. Mesuré sur une personne de 332 visages après deux refus, sur trois lancements : 326, 304, puis 99 visages avant ; 331 à chaque fois maintenant.
 - **Cadres emboîtés** : un cadre pris à 80 % dans un autre désigne le même visage (`NESTED`). Le clic va au cadre de devant, le plus petit.
-- **Écrans** : « Vérifier les visages… » montre 60 visages d'une personne, les plus éloignés de son visage moyen d'abord. « Visages sans nom… » en montre 300, les plus proches d'une personne nommée d'abord ; un prénom est proposé à partir de 0,4 de ressemblance.
+- **Écrans** : « Vérifier les visages… » montre 60 visages d'une personne, les plus éloignés de son visage moyen d'abord. « Visages sans nom… » en montre 300, les plus proches d'une personne nommée d'abord ; un prénom est proposé à partir de 0,55 (voir ci-dessous).
+
+## Où vont les visages après une correction (23 décembre 2026)
+
+Mesuré sur 2 501 visages, avec des erreurs glissées exprès chez deux personnes : 418 erreurs restantes après un ou deux refus. Référence : les groupes existants, sans vérification à l'œil.
+
+- **Chercher parmi toutes les personnes.** Avant, un visage semblable ne pouvait rejoindre que la personne où était parti le visage retiré. Maintenant il va à la plus ressemblante, à 0,6 au moins, avec 0,1 d'avance sur la personne quittée, et sur la deuxième s'il s'agit d'un prénom. Résultat : 370 à 390 erreurs sur 418 vont à la bonne personne, 2 à une mauvaise, et 1 bon visage au plus part à tort.
+- **Un groupe sans nom attire à partir de trois visages.** Sans cette règle : 7 mauvaises attributions et 13 bons visages perdus.
+- **Seuil propre à chaque visage** : un visage doit ressembler davantage à la personne qu'aux erreurs déjà signalées chez elle, pour y être rattaché ou proposé. Avec 10 % des erreurs signalées, 93 fausses propositions tombent à 22 ; aucune bonne ou presque n'est perdue.
+- **Proposer un prénom** : moyenne des trois visages les plus proches, à 0,55. Sur 1 058 visages d'autres personnes : 7 fausses propositions, contre 66 avec le visage moyen à 0,4.
+- **Les suiveurs ne servent pas d'exemples** (`faces.followed_to`) tant qu'ils ne sont pas confirmés. Vingt-quatre refus injustes, trois passages chacun : 6 visages partis au plus, tous au premier passage.
+- **Au-delà de 12 visages, l'application demande** (`MANY`). Un refus de les déplacer est retenu (`faces.kept_by`).
+- **Durée** : réexamen de 46 900 visages en 2,2 s ; propositions pour 33 260 visages sans nom en 1 s.

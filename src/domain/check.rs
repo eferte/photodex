@@ -62,7 +62,7 @@ mod tests {
     use crate::domain::faces::KnownFace;
 
     fn placed(id: FaceId, embedding: [f32; 2], confirmed: bool) -> Placed {
-        Placed { id, face: KnownFace { media: 100 + id, embedding: embedding.to_vec(), refused: false }, confirmed, unsure: false }
+        Placed { id, face: KnownFace { media: 100 + id, embedding: embedding.to_vec(), refused: false, followed: false }, confirmed, unsure: false, kept: false }
     }
 
     #[test]

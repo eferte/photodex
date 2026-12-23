@@ -19,7 +19,7 @@ use crate::domain::ports::{
 use crate::domain::search::{SearchIndex, split_people, written};
 use crate::domain::avatar::{self, Kind, Looks};
 use crate::domain::tidy;
-use crate::domain::{Finding, FoundFile, Media, MediaId, MediaKind, Picture, age};
+use crate::domain::{FaceId, Finding, FoundFile, Media, MediaId, MediaKind, PersonId, Picture, age};
 use anyhow::{Context as _, Result, ensure};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +59,18 @@ pub struct Reviewed {
     pub name: Option<String>,
     /// Nombre de visages partis, par personne d'arrivée.
     pub moved: Vec<(Option<String>, usize)>,
+    /// Visages que l'utilisateur lui avait retirés et qui ont trouvé leur prénom.
+    pub recognised: Vec<(String, usize)>,
+}
+
+/// Départ trop nombreux pour se faire sans l'accord de l'utilisateur.
+#[derive(Clone)]
+pub struct Departure {
+    pub from: PersonId,
+    pub name: Option<String>,
+    pub moves: Vec<(FaceId, PersonId)>,
+    /// Nombre de visages à déplacer, par personne d'arrivée.
+    pub to: Vec<(Option<String>, usize)>,
 }
 
 /// De quoi juger les seuils du regroupement des visages.
@@ -126,6 +138,8 @@ pub struct Library {
     merge_due: AtomicBool,
     /// Réexamens terminés, pas encore annoncés.
     reviewed: Mutex<Vec<Reviewed>>,
+    /// Départs qui attendent l'accord de l'utilisateur.
+    departures: Mutex<Vec<Departure>>,
     /// Où en étaient les visages avant chaque correction, la dernière en fin.
     corrections: Mutex<Vec<Vec<crate::domain::faces::FaceState>>>,
 }
@@ -157,6 +171,7 @@ impl Library {
             review_due: AtomicBool::new(false),
             merge_due: AtomicBool::new(false),
             reviewed: Mutex::new(Vec::new()),
+            departures: Mutex::new(Vec::new()),
             corrections: Mutex::new(Vec::new()),
         })
     }
@@ -567,6 +582,7 @@ impl Library {
     pub fn reset_faces(self: &Arc<Self>) -> Result<()> {
         self.catalog()?.reset_faces()?;
         self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.refresh();
         Ok(())
     }
@@ -936,7 +952,7 @@ fn failed(findings: &[Finding]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::PersonId;
+    use crate::domain::FileStamp;
     use crate::adapters::sqlite::SqliteCatalog;
     use std::path::Path;
 
@@ -1196,6 +1212,79 @@ mod tests {
         catalog.review_corrected().unwrap();
         library.review().unwrap();
         assert!(library.take_reviewed().is_empty());
+        std::fs::remove_file(index).ok();
+    }
+
+    /// Paulette a trois vrais visages et `mistakes` visages de Zoé, connue par
+    /// ailleurs ; l'utilisateur en retire un premier. Rend Paulette et Zoé.
+    fn mixed_up(catalog: &mut dyn Catalog, mistakes: i64) -> (PersonId, PersonId, FaceId) {
+        let root = catalog.root_id(Path::new("/photos")).unwrap();
+        let files: Vec<FoundFile> = (0..mistakes + 8)
+            .map(|n| FoundFile { rel_path: format!("m{n}.jpg"), kind: MediaKind::Image, stamp: FileStamp { size: 1, mtime: 1 } })
+            .collect();
+        catalog.apply_scan(root, &files, &[]).unwrap();
+        let media: Vec<MediaId> = catalog.media_ids(None).unwrap();
+        let (paulette, zoe) = (catalog.create_person().unwrap(), catalog.create_person().unwrap());
+        catalog.name_person(paulette, "Paulette").unwrap();
+        catalog.name_person(zoe, "Zoé").unwrap();
+        let mut first = 0;
+        for n in 0..mistakes + 6 {
+            let (person, embedding) = match n {
+                0..3 => (paulette, [1.0, 0.0]),
+                3..6 => (zoe, [0.0, 1.0]),
+                _ => (paulette, [0.1, 0.995]),
+            };
+            let face = crate::domain::Face { bounds: [0.0, 0.0, 0.1, 0.1], embedding: embedding.to_vec(), crop: vec![] };
+            first = catalog.add_face(media[n as usize], &face).unwrap();
+            catalog.assign_faces(&[(first, person)]).unwrap();
+        }
+        catalog.detach_face(first).unwrap();
+        (paulette, zoe, first)
+    }
+
+    #[test]
+    fn a_refused_face_and_its_lookalikes_find_who_they_are() {
+        let (library, _, index) = library("reconnus", Fake::default());
+        let mut catalog = library.catalog().unwrap();
+        let (paulette, zoe, _) = mixed_up(catalog.as_mut(), 4);
+        library.review().unwrap();
+        let reviewed = library.take_reviewed();
+        assert_eq!(reviewed[0].recognised, [("Zoé".to_string(), 1)]);
+        assert_eq!(reviewed[0].moved, [(Some("Zoé".to_string()), 3)]);
+        let faces = |person| catalog.person_faces(person).unwrap();
+        assert_eq!((faces(paulette).len(), faces(zoe).len()), (3, 7));
+        assert_eq!(faces(zoe).iter().filter(|placed| placed.face.followed && !placed.confirmed).count(), 4);
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn a_large_departure_waits_for_the_user() {
+        let (library, _, index) = library("depart", Fake::default());
+        let mut catalog = library.catalog().unwrap();
+        let (paulette, zoe, _) = mixed_up(catalog.as_mut(), 20);
+        let count = |person| library.catalog().unwrap().person_faces(person).unwrap().len();
+        library.review().unwrap();
+        // Le visage retiré a trouvé son prénom ; ses dix-neuf semblables attendent.
+        assert_eq!((count(paulette), count(zoe)), (22, 4));
+        let departure = library.departure_waiting().unwrap();
+        assert_eq!(departure.to, [(Some("Zoé".to_string()), 19)]);
+
+        // L'utilisateur en confirme un, puis accepte : lui seul reste, et tout s'annule.
+        catalog.confirm_faces(paulette, &[departure.moves[0].0]).unwrap();
+        assert_eq!(library.answer_departure(&departure, true).unwrap(), 18);
+        assert_eq!((count(paulette), count(zoe)), (4, 22));
+        assert!(library.departure_waiting().is_none());
+        assert_eq!(library.undo_correction().unwrap().unwrap().len(), 18);
+        assert_eq!((count(paulette), count(zoe)), (22, 4));
+
+        // Laissés sur place, ils ne sont plus redemandés.
+        catalog.review_corrected().unwrap();
+        library.review().unwrap();
+        library.answer_departure(&library.departure_waiting().unwrap(), false).unwrap();
+        catalog.review_corrected().unwrap();
+        library.review().unwrap();
+        assert!(library.departure_waiting().is_none());
+        assert_eq!(count(paulette), 22);
         std::fs::remove_file(index).ok();
     }
 

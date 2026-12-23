@@ -1,9 +1,10 @@
 //! Ports : ce dont le cœur a besoin, implémenté par les adaptateurs.
 
 use super::cutout::{Click, Mask};
-use super::faces::{Candidate, FaceState, KnownFace, Placed, Review};
+use super::faces::{Candidate, FaceState, KnownFace, Placed};
 use super::parallax::DepthMap;
 use super::portraits::{Expression, Portrait};
+use super::review::Review;
 use super::{
     Face, FaceId, FaceTag, FileStamp, Finding, FoundFile, Media, MediaId, Person, PersonId,
     Picture, RootId,
@@ -109,9 +110,18 @@ pub trait Catalog {
     /// Personnes à réexaminer : l'utilisateur en a retiré des visages depuis
     /// leur dernier réexamen.
     fn reviews_waiting(&self) -> Result<Vec<PersonId>>;
-    /// De quoi réexaminer `person` : ses visages, et ceux des personnes où
-    /// sont partis les visages que l'utilisateur lui a retirés.
+    /// De quoi réexaminer `person` : ses visages, et ceux que l'utilisateur
+    /// lui a retirés.
     fn review_of(&self, person: PersonId) -> Result<Review>;
+    /// Prénoms des personnes hors corbeille.
+    fn names(&self) -> Result<HashMap<PersonId, String>>;
+    /// Déplace des visages de `from` à la suite d'un réexamen : ils ne servent
+    /// pas d'exemple avant d'être confirmés. Ceux qui ont quitté `from`
+    /// entre-temps restent où ils sont. Rend les visages déplacés.
+    fn follow_faces(&mut self, from: PersonId, moves: &[(FaceId, PersonId)]) -> Result<Vec<(FaceId, PersonId)>>;
+    /// Retient que l'utilisateur a voulu garder ces visages chez `person` :
+    /// les réexamens suivants les y laissent.
+    fn keep_faces(&mut self, person: PersonId, faces: &[FaceId]) -> Result<()>;
     /// Visages que l'utilisateur a rangés lui-même, avec leur personne.
     fn confirmed_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
     /// Visages assez nets que personne n'a nommés, hors corbeille.

@@ -12,6 +12,7 @@ pub mod mosaic;
 pub mod parallax;
 pub mod portraits;
 pub mod ports;
+pub mod review;
 pub mod search;
 pub mod effects;
 pub mod tidy;

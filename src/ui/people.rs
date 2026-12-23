@@ -1,13 +1,13 @@
 //! Bandeau des personnes : filtrer la grille sur quelqu'un et lui donner un nom.
 
-use super::palette::{ACTIVE, CONTROL, DANGER, FOCUS, HOVER, MUTED, SOFT, TEXT};
+use super::palette::{ACTIVE, CARD, CONTROL, DANGER, FOCUS, HOVER, MUTED, SOFT, TEXT};
 use super::button::{button, Look, toggle};
 use super::Gallery;
 use super::icons::reachable;
 use super::scope::Scope;
 use super::text_input::{KeyOutcome, Typing, typing};
 use super::thumbs::Source;
-use crate::app::{Library, Reviewed};
+use crate::app::{Departure, Library, Reviewed};
 use crate::domain::PersonId;
 use gpui::{
     Context, KeyDownEvent, MouseButton, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
@@ -31,19 +31,43 @@ const FOLLOWING: &str = "Les visages semblables suivent dans quelques secondes."
 
 /// « 38 visages semblables ont quitté Paulette : 30 vers Zoé, 8 vers un inconnu. »
 fn review_said(reviewed: &Reviewed) -> String {
+    let name = reviewed.name.as_deref().unwrap_or("une personne sans nom");
+    let mut said: Vec<String> = reviewed
+        .recognised
+        .iter()
+        .map(|(to, count)| {
+            let joined = if *count > 1 { "ont rejoint" } else { "a rejoint" };
+            format!("{} de {name} {joined} {to}.", super::words::count(*count, "visage retiré"))
+        })
+        .collect();
     let total: usize = reviewed.moved.iter().map(|(_, count)| count).sum();
-    let mut parts: Vec<String> =
-        reviewed.moved.iter().filter_map(|(name, count)| Some(format!("{count} vers {}", name.as_ref()?))).collect();
-    let strangers: Vec<usize> =
-        reviewed.moved.iter().filter(|(name, _)| name.is_none()).map(|(_, count)| *count).collect();
+    if total > 0 {
+        let left = if total > 1 { "ont quitté" } else { "a quitté" };
+        said.push(format!("{} {left} {name} : {}.", super::words::count(total, "visage semblable"), arrivals_said(&reviewed.moved)));
+    }
+    said.join(" ")
+}
+
+/// « 38 visages de Paulette ressemblent à vos corrections. Les déplacer ? 30 vers Zoé, 8 vers un inconnu. »
+fn departure_said(departure: &Departure) -> String {
+    let name = departure.name.as_deref().unwrap_or("cette personne sans nom");
+    format!(
+        "{} de {name} ressemblent à vos corrections. Les déplacer ? {}.",
+        super::words::count(departure.moves.len(), "visage"),
+        arrivals_said(&departure.to)
+    )
+}
+
+/// « 30 vers Zoé, 8 vers des inconnus »
+fn arrivals_said(arrivals: &[(Option<String>, usize)]) -> String {
+    let mut parts: Vec<String> = arrivals.iter().filter_map(|(name, count)| Some(format!("{count} vers {}", name.as_ref()?))).collect();
+    let strangers: Vec<usize> = arrivals.iter().filter(|(name, _)| name.is_none()).map(|(_, count)| *count).collect();
     match strangers[..] {
         [] => {}
         [count] => parts.push(format!("{count} vers un inconnu")),
         _ => parts.push(format!("{} vers des inconnus", strangers.iter().sum::<usize>())),
     }
-    let left = if total > 1 { "ont quitté" } else { "a quitté" };
-    let name = reviewed.name.as_deref().unwrap_or("une personne sans nom");
-    format!("{} {left} {name} : {}.", super::words::count(total, "visage semblable"), parts.join(", "))
+    parts.join(", ")
 }
 
 impl Gallery {
@@ -124,6 +148,7 @@ impl Gallery {
             let library = self.library.clone();
             Self::background(cx, move || library.review(), |this, reviewed, cx| {
                 this.people.reviewing = false;
+                cx.notify();
                 this.refresh_unnamed_faces(cx);
                 if let Err(err) = reviewed {
                     this.report("Le réexamen des visages", &err);
@@ -138,6 +163,49 @@ impl Gallery {
             self.refresh_checked_faces(cx);
             self.faces_changed(cx);
         }
+    }
+
+    /// La question posée quand beaucoup de visages suivraient une correction.
+    pub(super) fn render_departure(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let departure = self.library.departure_waiting()?;
+        let said = departure_said(&departure);
+        let answer = |id: &'static str, label: &str, leave: bool| {
+            let departure = departure.clone();
+            button(id, label.to_string(), Look::Plain)
+                .flex_none()
+                .on_click(cx.listener(move |this, _, _, cx| this.answer_departure(departure.clone(), leave, cx)))
+        };
+        let (move_them, leave_them) = (answer("departure-move", "Les déplacer", true), answer("departure-leave", "Les laisser", false));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(CARD))
+                .child(div().flex_1().min_w_0().child(said))
+                .child(move_them)
+                .child(leave_them),
+        )
+    }
+
+    fn answer_departure(&mut self, departure: Departure, leave: bool, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        Self::background(cx, move || library.answer_departure(&departure, leave), move |this, moved, cx| {
+            match moved {
+                Err(err) => this.report("Le déplacement des visages", &err),
+                Ok(_) if !leave => this.tell("Ces visages restent où ils sont.".into()),
+                Ok(moved) => this.tell_corrected(format!("{}.", super::words::count(moved, "visage déplacé"))),
+            }
+            this.find_lookalikes();
+            this.refresh_checked_faces(cx);
+            this.refresh_unnamed_faces(cx);
+            this.faces_changed(cx);
+        });
     }
 
     /// Sélectionne la personne, ou la désélectionne si elle l'était déjà.
@@ -661,9 +729,16 @@ mod tests {
     #[test]
     fn a_review_is_said_with_where_the_faces_went() {
         let moved = vec![(Some("Zoé".to_string()), 30), (None, 5), (None, 3)];
-        let reviewed = Reviewed { name: Some("Paulette".into()), moved };
+        let reviewed = Reviewed { name: Some("Paulette".into()), moved, recognised: vec![] };
         assert_eq!(review_said(&reviewed), "38 visages semblables ont quitté Paulette : 30 vers Zoé, 8 vers des inconnus.");
-        let reviewed = Reviewed { name: Some("Paulette".into()), moved: vec![(None, 1)] };
-        assert_eq!(review_said(&reviewed), "1 visage semblable a quitté Paulette : 1 vers un inconnu.");
+        let reviewed = Reviewed { name: Some("Paulette".into()), moved: vec![(None, 1)], recognised: vec![("Zoé".into(), 1)] };
+        assert_eq!(review_said(&reviewed), "1 visage retiré de Paulette a rejoint Zoé. 1 visage semblable a quitté Paulette : 1 vers un inconnu.");
+    }
+
+    #[test]
+    fn a_large_departure_is_asked_with_where_the_faces_would_go() {
+        let to = vec![(Some("Zoé".to_string()), 30), (None, 8)];
+        let departure = Departure { from: 1, name: Some("Paulette".into()), moves: vec![(1, 2); 38], to };
+        assert_eq!(departure_said(&departure), "38 visages de Paulette ressemblent à vos corrections. Les déplacer ? 30 vers Zoé, 8 vers un inconnu.");
     }
 }
