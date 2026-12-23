@@ -1,19 +1,21 @@
 //! Panneau de réglages : dossiers indexés, emplacements, recalculs, modèles.
 //! Et le bandeau qui explique un téléchargement de modèle en cours.
 
+use super::palette::{ACCENT, CARD, CONTROL, ERROR, LINE, MUTED, SOFT, VEIL};
+use super::button::{button, Look};
 use super::Gallery;
 use crate::domain::ports::{Location, Locations, ModelPack, ModelState};
 use super::avatar::INSTRUCTION_SETTING;
+use super::question::Confirm;
 use super::text_input::{KeyOutcome, TextInput, typing};
 use crate::domain::avatar::{FIGURINE, WHO};
-use gpui::{Context, KeyDownEvent, PathPromptOptions, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Context, FocusHandle, KeyDownEvent, PathPromptOptions, Window, div, prelude::*, px, rgb};
 use std::path::PathBuf;
 
 pub struct Settings {
+    pub(super) focus: FocusHandle,
     roots: Vec<PathBuf>,
     locations: Locations,
-    /// Action destructrice cliquée une fois, en attente du second clic.
-    confirm: Option<String>,
     note: Option<String>,
     /// Serveurs de modèles, séparés par des espaces.
     sources: TextInput,
@@ -43,20 +45,6 @@ pub(super) fn seconds(duration: f32) -> String {
     }
 }
 
-pub(super) fn action(id: impl Into<gpui::ElementId>, label: impl Into<gpui::SharedString>) -> Stateful<gpui::Div> {
-    let label = label.into();
-    let action = div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(0x2a2a2a))
-        .hover(|style| style.bg(rgb(0x4a4a4a)))
-        .child(label.clone());
-    super::icons::reachable(action, label)
-}
-
 /// Barre d'avancement, `progress` de 0 à 1.
 pub(super) fn progress_bar(progress: f32) -> gpui::Stateful<gpui::Div> {
     let bar = div()
@@ -66,19 +54,23 @@ pub(super) fn progress_bar(progress: f32) -> gpui::Stateful<gpui::Div> {
         .aria_numeric_value((progress.clamp(0.0, 1.0) * 100.0).round() as f64)
         .aria_min_numeric_value(0.0)
         .aria_max_numeric_value(100.0);
-    bar.w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(0x3a3a3a)).child(
-        div().h_full().w(px(220.0 * progress.clamp(0.0, 1.0))).rounded_full().bg(rgb(0x4a8fe0)),
+    bar.w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(LINE)).child(
+        div().h_full().w(px(220.0 * progress.clamp(0.0, 1.0))).rounded_full().bg(rgb(ACCENT)),
     )
 }
 
 impl Gallery {
-    pub(super) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = match self.settings {
             Some(_) => None,
             None => Some(Settings {
+                focus: {
+                    let focus = cx.focus_handle();
+                    focus.focus(window, cx);
+                    focus
+                },
                 roots: self.catalog.roots().unwrap_or_default(),
                 locations: self.library.locations(),
-                confirm: None,
                 note: None,
                 sources: {
                     let mut field = TextInput::new(cx);
@@ -101,35 +93,12 @@ impl Gallery {
         if let Some(settings) = &mut self.settings {
             settings.roots = self.catalog.roots().unwrap_or_default();
             settings.locations = self.library.locations();
-            settings.confirm = None;
             settings.note = Some(note.unwrap_or_else(|err| super::words::said(&err)));
         }
         self.reload(cx);
     }
 
-    /// Premier clic : demande confirmation et renvoie `false`. Second : `true`.
-    fn confirmed(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let Some(settings) = &mut self.settings else { return false };
-        if settings.confirm.as_deref() == Some(key) {
-            settings.confirm = None;
-            return true;
-        }
-        settings.confirm = Some(key.to_string());
-        cx.notify();
-        false
-    }
-
-    /// Bouton d'action destructrice, qui devient « Confirmer ? » au premier clic.
-    fn guarded(&self, key: String, label: &'static str) -> Stateful<gpui::Div> {
-        let waiting = self.settings.as_ref().is_some_and(|s| s.confirm.as_deref() == Some(&key));
-        action(gpui::SharedString::from(key), if waiting { "Confirmer ?" } else { label })
-            .when(waiting, |button| button.bg(rgb(0x8a2c2c)))
-    }
-
-    fn remove_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if !self.confirmed(&format!("root:{}", root.display()), cx) {
-            return;
-        }
+    pub(super) fn remove_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         // Le retrait attend la fin d'une indexation en cours : jamais sur le fil d'interface.
         if let Some(settings) = &mut self.settings {
             settings.note = Some(format!("Retrait de {}…", root.display()));
@@ -140,7 +109,7 @@ impl Gallery {
             let label = root.display().to_string();
             let removed = cx.background_spawn(async move { library.remove_root(&root) }).await;
             this.update(cx, |this, cx| {
-                this.close_face_screen(cx);
+                this.uncover_grid(cx);
                 this.people.selected = None;
                 this.search.results = None;
                 let note = removed
@@ -152,25 +121,19 @@ impl Gallery {
         .detach();
     }
 
-    fn recompute(&mut self, analyzer: &'static str, label: &'static str, cx: &mut Context<Self>) {
-        if !self.confirmed(&format!("recompute:{analyzer}"), cx) {
-            return;
-        }
+    pub(super) fn recompute(&mut self, analyzer: &'static str, label: &'static str, cx: &mut Context<Self>) {
         let started = self.library.recompute(analyzer).map(|()| format!("{label} : recalcul lancé."));
         self.settings_changed(started, cx);
     }
 
-    fn reset_faces(&mut self, cx: &mut Context<Self>) {
-        if !self.confirmed("reset-faces", cx) {
-            return;
-        }
+    pub(super) fn reset_faces(&mut self, cx: &mut Context<Self>) {
         if let Some(settings) = &mut self.settings {
             settings.note = Some("Effacement des visages…".to_string());
         }
         cx.notify();
         let library = self.library.clone();
         Self::background(cx, move || library.reset_faces(), |this, reset, cx| {
-            this.close_face_screen(cx);
+            this.uncover_grid(cx);
             this.people.selected = None;
             this.people.name.text.clear();
             this.people.lookalikes.clear();
@@ -185,10 +148,7 @@ impl Gallery {
         });
     }
 
-    fn delete_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if !self.confirmed(&format!("model:{id}"), cx) {
-            return;
-        }
+    pub(super) fn delete_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let deleted = self.library.delete_model(id).map(|()| "Modèle supprimé.".to_string());
         self.packs = self.library.model_packs();
         self.settings_changed(deleted, cx);
@@ -262,7 +222,7 @@ impl Gallery {
     fn render_pack(&self, pack: &ModelPack, cx: &mut Context<Self>) -> gpui::Div {
         let id = pack.id;
         let download = |label: &'static str, cx: &mut Context<Self>| {
-            action(("download", pack.size as usize), label).on_click(cx.listener(
+            button(("download", pack.size as usize), label, Look::Plain).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.library.download_model(id);
                     cx.notify();
@@ -272,8 +232,8 @@ impl Gallery {
         let state = match &pack.state {
             ModelState::Installed if pack.base => div().child("Installé (modèle de base)"),
             ModelState::Installed => div().child(
-                self.guarded(format!("model:{id}"), "Supprimer")
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete_model(id, cx))),
+                button(gpui::SharedString::from(format!("model:{id}")), "Supprimer…", Look::Plain)
+                    .on_click(cx.listener(move |this, _, window, cx| this.ask(Confirm::DeleteModel(id), window, cx))),
             ),
             ModelState::Missing => div().child(download("Télécharger", cx)),
             ModelState::Downloading(progress) => div()
@@ -287,7 +247,7 @@ impl Gallery {
                 .items_center()
                 .gap_2()
                 .child(download("Réessayer", cx))
-                .child(div().text_xs().text_color(rgb(0xe07a7a)).child(reason.clone())),
+                .child(div().text_xs().text_color(rgb(ERROR)).child(reason.clone())),
         };
         let estimate = self.library.machine().map_or(String::new(), |machine| {
             format!(" Environ {} par photo sur ce poste.", seconds(machine.estimate(pack.reference_seconds)))
@@ -311,7 +271,7 @@ impl Gallery {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x909090))
+                            .text_color(rgb(MUTED))
                             .child(format!("{}{estimate}", pack.purpose)),
                     )
                     .children(addresses),
@@ -344,8 +304,8 @@ impl Gallery {
                 machine.cores
             )
         });
-        let section = |title: &'static str| div().pt_4().text_xs().text_color(rgb(0x909090)).child(title);
-        let hint = |text: &'static str| div().text_xs().text_color(rgb(0x909090)).child(text);
+        let section = |title: &'static str| div().pt_4().text_xs().text_color(rgb(MUTED)).child(title);
+        let hint = |text: &'static str| div().text_xs().text_color(rgb(MUTED)).child(text);
 
         let roots: Vec<_> = settings
             .roots
@@ -353,8 +313,8 @@ impl Gallery {
             .map(|root| {
                 let path = root.clone();
                 div().flex().items_center().gap_3().child(div().flex_1().child(root.display().to_string())).child(
-                    self.guarded(format!("root:{}", root.display()), "Oublier ce dossier (les fichiers restent)")
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_root(path.clone(), cx))),
+                    button(gpui::SharedString::from(format!("root:{}", root.display())), "Oublier ce dossier…", Look::Plain)
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask(Confirm::ForgetFolder(path.clone()), window, cx))),
                 )
             })
             .collect();
@@ -365,11 +325,11 @@ impl Gallery {
                 .items_center()
                 .gap_3()
                 .child(div().w(px(70.0)).child(label))
-                .child(div().flex_1().text_color(rgb(0xb0b0b0)).child(path.display().to_string()))
-                .child(action(("reveal", id), "Afficher").on_click(cx.listener(
+                .child(div().flex_1().text_color(rgb(SOFT)).child(path.display().to_string()))
+                .child(button(("reveal", id), "Afficher", Look::Plain).on_click(cx.listener(
                     move |_, _, _, cx| cx.reveal_path(&shown),
                 )))
-                .child(action(("move", id), "Changer…").on_click(cx.listener(
+                .child(button(("move", id), "Changer…", Look::Plain).on_click(cx.listener(
                     move |this, _, _, cx| this.choose_location(which, cx),
                 )))
         };
@@ -377,15 +337,17 @@ impl Gallery {
         let recompute: Vec<_> = RECOMPUTABLE
             .iter()
             .map(|&(analyzer, label)| {
-                self.guarded(format!("recompute:{analyzer}"), label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.recompute(analyzer, label, cx)))
+                button(gpui::SharedString::from(format!("recompute:{analyzer}")), format!("{label}…"), Look::Plain)
+                    .on_click(cx.listener(move |this, _, window, cx| this.ask(Confirm::Recompute(analyzer, label), window, cx)))
             })
             .collect();
         let packs: Vec<_> = self.packs.clone().iter().map(|pack| self.render_pack(pack, cx)).collect();
-        let note = self.settings.as_ref()?.note.clone();
+        let settings = self.settings.as_ref()?;
+        let note = settings.note.clone();
 
         let panel = div()
             .id("settings-panel")
+            .track_focus(&settings.focus)
             .w(px(820.0))
             .max_w_full()
             .flex()
@@ -393,25 +355,25 @@ impl Gallery {
             .gap_2()
             .p_6()
             .rounded_lg()
-            .bg(rgb(0x1f1f1f))
+            .bg(rgb(CARD))
             .border_1()
-            .border_color(rgb(0x3a3a3a))
+            .border_color(rgb(LINE))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .child(div().flex_1().text_lg().child("Réglages"))
-                    .child(action("settings-close", "Fermer").on_click(cx.listener(
-                        |this, _, _, cx| this.toggle_settings(cx),
+                    .child(button("settings-close", "Fermer", Look::Plain).on_click(cx.listener(
+                        |this, _, window, cx| this.toggle_settings(window, cx),
                     ))),
             )
             .children(note.map(|note| {
                 // Sous le titre, là où l'on regarde : en bas du panneau, la réponse passait inaperçue.
-                div().px_2().py_1().rounded_md().bg(rgb(0x2a2a2a)).child(note)
+                div().px_2().py_1().rounded_md().bg(rgb(CONTROL)).child(note)
             }))
             .child(section("DOSSIERS DE PHOTOS"))
             .children(roots)
-            .child(div().flex().child(action("settings-add", "Ajouter un dossier").on_click(
+            .child(div().flex().child(button("settings-add", "Ajouter un dossier", Look::Plain).on_click(
                 cx.listener(|this, _, _, cx| this.add_folder(cx)),
             )))
             .child(section("EMPLACEMENTS"))
@@ -427,27 +389,27 @@ impl Gallery {
                 "Efface tous les visages détectés, les personnes, leurs prénoms et vos corrections, puis relance la détection sur toutes les photos. Les photos, les vignettes et le reste de l'index restent en place.",
             ))
             .child(div().flex().child(
-                self.guarded("reset-faces".to_string(), "Recommencer les visages")
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_faces(cx))),
+                button("reset-faces", "Recommencer les visages…", Look::Plain)
+                    .on_click(cx.listener(|this, _, window, cx| this.ask(Confirm::ResetFaces, window, cx))),
             ))
             .child(section("MODÈLES D'IA"))
             .child(hint(
                 "Seuls les modèles de cette liste peuvent être téléchargés, à la version indiquée : un fichier qui n'est pas exactement celui attendu est refusé. Ils servent ensuite hors ligne.",
             ))
-            .child(div().text_xs().text_color(rgb(0x909090)).child(machine))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(machine))
             .children(packs)
             .child(section("SERVEURS DE MODÈLES"))
             .child(hint(
                 "Adresses essayées dans l'ordre, séparées par un espace (miroirs). Entrée pour valider.",
             ))
             .child(div().flex().child(sources))
-            .child(div().pt_3().text_color(rgb(0x909090)).child(
+            .child(div().pt_3().text_color(rgb(MUTED)).child(
                 "Consigne donnée à l'IA pour l'avatar figurine (en anglais, la langue qu'elle comprend le mieux). \
                  {qui} est remplacé par ce que l'application lit du portrait : sexe et âge apparents, cheveux, peau, lunettes, barbe. Entrée pour enregistrer.",
             ))
             .child(
                 div().flex().items_start().gap_2().child(instruction).child(
-                    action("instruction-reset", "Rétablir")
+                    button("instruction-reset", "Rétablir", Look::Plain)
                         .on_click(cx.listener(|this, _, _, cx| this.save_instruction(String::new(), cx))),
                 ),
             )
@@ -463,7 +425,7 @@ impl Gallery {
                 .items_center()
                 .justify_center()
                 .p_6()
-                .bg(gpui::rgba(0x000000cc))
+                .bg(gpui::rgba(VEIL))
                 .child(super::scroll::scrolled(panel, &self.dialog_scroll)),
         )
     }
@@ -490,7 +452,7 @@ impl Gallery {
                         let id = pack.id;
                         Some(
                             row.child(format!("Le modèle « {} » n'a pas pu être téléchargé : {reason}", pack.title))
-                                .child(action(("retry", pack.size as usize), "Réessayer").on_click(
+                                .child(button(("retry", pack.size as usize), "Réessayer", Look::Plain).on_click(
                                     cx.listener(move |this, _, _, _| this.library.download_model(id)),
                                 )),
                         )

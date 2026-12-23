@@ -1,7 +1,7 @@
 //! Gomme par modèle : MI-GAN réinvente ce qui se trouve derrière la zone
 //! effacée, textures comprises (ONNX, local).
 
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::Picture;
 use crate::domain::ports::Inpainter;
 use anyhow::{Result, anyhow, ensure};
@@ -30,12 +30,7 @@ impl Inpainter for MiGan {
         let (w, h) = (picture.width as usize, picture.height as usize);
         let plane = w * h;
         ensure!(hole.len() == plane && picture.rgba.len() == plane * 4, "dimensions incohérentes");
-        let mut image = vec![0u8; 3 * plane];
-        for (i, pixel) in picture.rgba.chunks_exact(4).enumerate() {
-            for c in 0..3 {
-                image[c * plane + i] = pixel[c];
-            }
-        }
+        let image = onnx::planes(picture.rgba.as_chunks::<4>().0.iter().copied(), onnx::RGB, |v, _| v);
         let mask: Vec<u8> = hole.iter().map(|hole| if *hole { FILL } else { KEEP }).collect();
         let image = Tensor::from_array(([1, 3, h, w], image)).map_err(|e| anyhow!("{e}"))?;
         let mask = Tensor::from_array(([1, 1, h, w], mask)).map_err(|e| anyhow!("{e}"))?;

@@ -17,7 +17,10 @@ impl Gallery {
         // La visionneuse vient de se fermer : retour à la vignette qu'elle montrait.
         let closed = !viewer_open && self.viewer.has_focus(window, cx);
         if (lost && !viewer_open) || closed {
-            self.grid.focus.focus(window, cx);
+            match &self.settings {
+                Some(settings) => settings.focus.focus(window, cx),
+                None => self.grid.focus.focus(window, cx),
+            }
         } else if lost {
             // Le bouton qui avait le focus a disparu (diaporama lancé, fenêtre
             // refermée) : sans cela, plus aucune touche ne répondrait.
@@ -31,7 +34,12 @@ impl Gallery {
     pub(super) fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Échap referme les réglages, où que soit le focus.
         if event.keystroke.key == "escape" && self.settings.is_some() {
-            self.toggle_settings(cx);
+            self.toggle_settings(window, cx);
+            self.grid.focus.focus(window, cx);
+            return cx.stop_propagation();
+        }
+        if event.keystroke.key == "escape" && self.grid_covered() {
+            self.uncover_grid(cx);
             self.grid.focus.focus(window, cx);
             return cx.stop_propagation();
         }
@@ -40,7 +48,7 @@ impl Gallery {
         }
         // Une question est posée : Entrée ou Échap y répondent, Tab ne
         // promène pas le focus derrière elle.
-        if self.confirm.is_some() || self.picks.confirm_trash.is_some() {
+        if self.question.is_some() {
             return cx.stop_propagation();
         }
         if event.keystroke.modifiers.shift {
@@ -60,15 +68,7 @@ impl Gallery {
     }
 
     pub(super) fn on_grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_key(&event.keystroke.key, cx) {
-            return;
-        }
-        // La grille est couverte : ses touches agiraient sur des photos cachées.
-        if self.on_face_screen() {
-            if event.keystroke.key == "escape" {
-                self.close_face_screen(cx);
-                cx.stop_propagation();
-            }
+        if self.grid_covered() {
             return;
         }
         let (columns, last) = (self.grid.layout.0.max(1), self.ids.len().saturating_sub(1));
@@ -90,10 +90,6 @@ impl Gallery {
             }
             "delete" | "backspace" => {
                 self.ask_trash(window, cx);
-                return cx.stop_propagation();
-            }
-            "escape" if self.keepsakes.previewing() => {
-                self.close_preview(cx);
                 return cx.stop_propagation();
             }
             "escape" if !self.picks.picked.is_empty() => {

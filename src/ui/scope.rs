@@ -1,12 +1,14 @@
 //! Ce que la grille montre : toutes les photos, ou un tri particulier
 //! (rafales de photos presque identiques, copies d'un même fichier, photos ratées).
 
+use super::palette::{ACTIVE, BAR, MUTED, TEXT};
+use super::button::{button, Look, toggle};
 use super::Gallery;
-use super::icons::{ACTIVE, icon, icon_button};
+use super::icons::{icon, icon_button};
 use super::text_input::{KeyOutcome, typing};
 use crate::domain::portraits::Mood;
 use crate::domain::{AlbumId, MediaId, PersonId};
-use gpui::{Context, KeyDownEvent, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Context, KeyDownEvent, Window, div, prelude::*, px, rgb};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -44,7 +46,7 @@ impl Gallery {
     pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         let scope = if self.scope == scope { Scope::All } else { scope };
         self.scope = scope;
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         self.marks.clear();
         self.paths.clear();
         self.search.input.text.clear();
@@ -93,7 +95,7 @@ impl Gallery {
                     this.paths = paths.iter().map(|(id, path)| (*id, path.display().to_string().into())).collect();
                     this.search.results = Some(groups.concat());
                 }
-                Err(err) => this.notice = Some(super::words::said(&err)),
+                Err(err) => this.report("La recherche", &err),
             }
             this.reload(cx);
         });
@@ -112,7 +114,7 @@ impl Gallery {
         match kept {
             Ok(album) => {
                 self.albums.list = self.catalog.albums().unwrap_or_default();
-                self.notice = Some(format!("Album vivant « {query} » créé : il montrera aussi les photos à venir."));
+                self.tell(format!("Album vivant « {query} » créé : il montrera aussi les photos à venir."));
                 self.set_scope(Scope::Album(album), cx);
             }
             Err(err) => self.report("La création de l'album", &err),
@@ -142,7 +144,7 @@ impl Gallery {
     pub(super) fn toggle_favourite(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
         let all = !ids.is_empty() && ids.iter().all(|id| self.favourites.contains(id));
         if let Err(err) = self.catalog.set_favourite(&ids, !all) {
-            self.notice = Some(super::words::said(&err));
+            self.report("L'enregistrement du favori", &err);
         }
         self.reload(cx);
     }
@@ -159,10 +161,10 @@ impl Gallery {
         }
         let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
         let name = self.albums.list.iter().find(|known| known.id == album).map(|album| album.name.clone()).unwrap_or_default();
-        self.notice = Some(match self.catalog.set_in_album(album, &ids, true) {
-            Ok(()) => format!("{} dans l'album « {name} ».", super::words::count(ids.len(), "photo rangée")),
-            Err(err) => super::words::said(&err),
-        });
+        match self.catalog.set_in_album(album, &ids, true) {
+            Ok(()) => self.tell(format!("{} dans l'album « {name} ».", super::words::count(ids.len(), "photo rangée"))),
+            Err(err) => self.report("Le rangement dans l'album", &err),
+        }
         self.clear_picks(cx);
         self.reload(cx);
     }
@@ -180,7 +182,7 @@ impl Gallery {
                         self.set_scope(Scope::Album(album), cx);
                         self.grid.focus.focus(window, cx);
                     }
-                    Err(err) => self.notice = Some(super::words::said(&err)),
+                    Err(err) => self.report("La création de l'album", &err),
                 }
             }
             KeyOutcome::Cancelled => {
@@ -198,17 +200,17 @@ impl Gallery {
     fn leave_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
         let ids: Vec<MediaId> = self.picks.picked.iter().copied().collect();
         if let Err(err) = self.catalog.set_in_album(album, &ids, false) {
-            self.notice = Some(super::words::said(&err));
+            self.report("Le retrait de l'album", &err);
         }
         self.clear_picks(cx);
         self.reload(cx);
     }
 
     pub(super) fn delete_album(&mut self, album: AlbumId, cx: &mut Context<Self>) {
-        self.notice = Some(match self.catalog.delete_album(album) {
-            Ok(()) => "Album supprimé ; ses photos restent dans la bibliothèque.".to_string(),
-            Err(err) => super::words::said(&err),
-        });
+        match self.catalog.delete_album(album) {
+            Ok(()) => self.tell("Album supprimé ; ses photos restent dans la bibliothèque.".to_string()),
+            Err(err) => self.report("La suppression de l'album", &err),
+        }
         self.set_scope(Scope::All, cx);
     }
 
@@ -224,7 +226,7 @@ impl Gallery {
                 Some(_) => format!("{} (vivant)", album.name),
                 None => format!("{} ({})", album.name, album.count),
             };
-            tag(("album", i), label, self.scope == Scope::Album(id))
+            toggle(("album", i), label, self.scope == Scope::Album(id))
                 .on_click(cx.listener(move |this, _, _, cx| this.click_album(id, cx)))
         });
         let shown = match self.scope {
@@ -247,7 +249,7 @@ impl Gallery {
                 .gap_1()
                 .px_2()
                 .pb_2()
-                .child(icon("folder").text_color(rgb(0x909090)))
+                .child(icon("folder").text_color(rgb(MUTED)))
                 .children(albums)
                 .child(match self.albums.naming {
                     true => self
@@ -255,25 +257,25 @@ impl Gallery {
                         .name
                         .render("album-name", "Nom de l'album", window, typing(cx, |this| Some(&mut this.albums.name)))
                         .on_key_down(cx.listener(Self::on_album_key)),
-                    false => tag(("album-new", 0), "Nouvel album…".into(), false).on_click(cx.listener(|this, _, window, cx| {
+                    false => button("album-new", "Nouvel album…", Look::Plain).on_click(cx.listener(|this, _, window, cx| {
                         this.albums.naming = true;
                         this.albums.name.focus(window, cx);
                         cx.notify();
                     })),
                 })
                 .children(searched.then(|| {
-                    tag(("album-live", 0), "Album vivant de cette recherche".into(), false)
+                    button("album-live", "Album vivant de cette recherche", Look::Plain)
                         .on_click(cx.listener(|this, _, _, cx| this.keep_search(cx)))
                 }))
                 .children(shown.filter(|_| picked > 0 && !live).map(|album| {
-                    tag(("album-leave", 0), "Retirer de l'album".into(), false)
+                    button("album-leave", "Retirer de l'album", Look::Plain)
                         .on_click(cx.listener(move |this, _, _, cx| this.leave_album(album, cx)))
                 }))
                 .children(shown.map(|album| {
-                    tag(("album-delete", 0), "Supprimer l'album".into(), false)
-                        .on_click(cx.listener(move |this, _, window, cx| this.ask(super::selection::Confirm::DeleteAlbum(album), window, cx)))
+                    button("album-delete", "Supprimer l'album", Look::Plain)
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask(super::question::Confirm::DeleteAlbum(album), window, cx)))
                 }))
-                .child(div().px_2().text_xs().text_color(rgb(0x909090)).child(hint)),
+                .child(div().px_2().text_xs().text_color(rgb(MUTED)).child(hint)),
         )
     }
 
@@ -361,12 +363,12 @@ impl Gallery {
             Scope::Failed => format!(
                 "{} peut-être, les pires d'abord. Cochez celles à jeter (Espace, ou {}+clic), puis Suppr.",
                 super::words::count(self.ids.len(), "photo ratée"),
-                super::words::PICK_KEY
+                super::words::COMMAND_KEY
             ),
         };
         let spares = (matches!(self.scope, Scope::Bursts | Scope::Copies) && !self.ids.is_empty()).then(|| {
             let label = if self.scope == Scope::Copies { "Cocher les copies en trop" } else { "Cocher les photos en trop" };
-            super::editor::chip(("pick-spares", 0), label, false)
+            button("pick-spares", label, Look::Plain)
                 .on_click(cx.listener(|this, _, _, cx| this.pick_spares(cx)))
         });
         Some(
@@ -377,7 +379,7 @@ impl Gallery {
                 .px_2()
                 .pb_2()
                 .text_xs()
-                .text_color(rgb(0x909090))
+                .text_color(rgb(MUTED))
                 .child(hint)
                 .children(spares)
                 .children(keep),
@@ -405,9 +407,9 @@ impl Gallery {
             .flex()
             .justify_end()
             .overflow_hidden()
-            .bg(gpui::rgba(0x000000c0))
+            .bg(gpui::rgba(BAR))
             .text_xs()
-            .text_color(rgb(0xe0e0e0))
+            .text_color(rgb(TEXT))
             .child(div().flex_none().whitespace_nowrap().child(folder))
     }
 
@@ -425,23 +427,6 @@ impl Gallery {
             .justify_center()
             .child(icon("award").text_color(rgb(0x101010)))
     }
-}
-
-/// Bouton à libellé variable (nom d'album), atteignable au clavier.
-pub(super) fn tag(id: (&'static str, usize), label: String, active: bool) -> Stateful<gpui::Div> {
-    let tag = div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(if active { rgb(ACTIVE) } else { rgb(0x2a2a2a) })
-        .hover(|style| style.bg(rgb(0x4a4a4a)))
-        .child(label.clone());
-    super::icons::reachable(tag, label)
-        .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
-        // L'état actif se voit aussi au contour, pas seulement à la couleur du fond.
-        .when(active, |element| element.border_color(rgb(0x8ab4f8)))
 }
 
 /// Fin du dossier du fichier, assez pour distinguer les copies sans déborder.

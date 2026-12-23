@@ -1,7 +1,7 @@
 //! Avatars par stylisation : de petits modèles redessinent un portrait en
 //! dessin animé, en peinture ou au trait (ONNX, local).
 
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::Picture;
 use crate::domain::ports::Stylizer;
 use anyhow::{Result, anyhow, bail, ensure};
@@ -46,17 +46,8 @@ impl Stylizers {
     }
 }
 
-/// Valeurs d'une image carrée, rangées par plan (`planar`) ou par point, dans
-/// l'ordre de couleurs `order`, chacune passée par `scale`.
-fn values(picture: &Picture, planar: bool, order: [usize; 3], scale: impl Fn(u8) -> f32) -> Vec<f32> {
-    let plane = (picture.width * picture.height) as usize;
-    let mut out = vec![0.0; 3 * plane];
-    for (i, pixel) in picture.rgba.chunks_exact(4).enumerate() {
-        for (c, &source) in order.iter().enumerate() {
-            out[if planar { c * plane + i } else { i * 3 + c }] = scale(pixel[source]);
-        }
-    }
-    out
+fn points(picture: &Picture) -> impl ExactSizeIterator<Item = [u8; 4]> {
+    picture.rgba.as_chunks::<4>().0.iter().copied()
 }
 
 fn run<'s>(session: &'s mut Session, name: &str, shape: Vec<usize>, input: Vec<f32>) -> Result<ort::session::SessionOutputs<'s>> {
@@ -84,7 +75,7 @@ impl Stylizer for Stylizers {
         let mut rgba = vec![255u8; plane * 4];
         match family {
             Family::DctNet => {
-                let input = values(&picture, false, [2, 1, 0], |v| v as f32);
+                let input = points(&picture).flat_map(|[r, g, b, _]| [b, g, r]).map(f32::from).collect();
                 let outputs = run(session, "input_image:0", vec![side, side, 3], input)?;
                 let (_, out) = outputs["output_image:0"].try_extract_tensor::<u8>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane * 3, "sortie inattendue du modèle");
@@ -93,7 +84,7 @@ impl Stylizer for Stylizers {
                 }
             }
             Family::FacePaint => {
-                let input = values(&picture, true, [0, 1, 2], |v| v as f32 / 127.5 - 1.0);
+                let input = onnx::planes(points(&picture), onnx::RGB, |v, _| v as f32 / 127.5 - 1.0);
                 let outputs = run(session, "input_image", vec![1, 3, side, side], input)?;
                 let (_, out) = outputs["output_image"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane * 3, "sortie inattendue du modèle");
@@ -104,7 +95,7 @@ impl Stylizer for Stylizers {
                 }
             }
             Family::Drawing => {
-                let input = values(&picture, true, [0, 1, 2], |v| v as f32 / 255.0);
+                let input = onnx::planes(points(&picture), onnx::RGB, |v, _| v as f32 / 255.0);
                 let outputs = run(session, "image", vec![1, 3, side, side], input)?;
                 let (_, out) = outputs["lines"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane, "sortie inattendue du modèle");

@@ -1,9 +1,10 @@
 //! Avatar dans la visionneuse : le portrait de la photo, redessiné dans le
 //! style choisi, à enregistrer à côté de l'original.
 
+use super::palette::{ACTIVE, BAR, MUTED};
+use super::button::toggle;
 use super::Gallery;
 use super::viewer::Mode;
-use super::editor::chip;
 use super::icons::icon_button;
 use super::viewer::to_render_image;
 use crate::domain::{FaceTag, Picture};
@@ -282,11 +283,11 @@ impl Gallery {
         // avant de lancer un dessin long.
         let kinds = painter.is_some().then(|| {
             div().flex().gap_1().children(Kind::ALL.into_iter().enumerate().map(|(i, choice)| {
-                chip(("avatar-kind", i), choice.label(), kind == Some(choice))
+                toggle(("avatar-kind", i), choice.label(), kind == Some(choice))
                     .on_click(cx.listener(move |this, _, _, cx| this.describe_avatar(Some(choice), tied, cx)))
             }))
             .child(
-                chip(("avatar-tied", 0), "Cheveux attachés", tied)
+                toggle("avatar-tied", "Cheveux attachés", tied)
                     .on_click(cx.listener(move |this, _, _, cx| this.describe_avatar(kind, !tied, cx))),
             )
         });
@@ -297,20 +298,20 @@ impl Gallery {
         let looks = Some({
             let effects = Effect::ALL.into_iter().enumerate().map(|(i, choice)| {
                 let picked = effect == Some(choice);
-                chip(("avatar-effect", i), choice.label(), picked).on_click(cx.listener(move |this, _, _, cx| {
+                toggle(("avatar-effect", i), choice.label(), picked).on_click(cx.listener(move |this, _, _, cx| {
                     this.pick_look(None, (!picked).then_some(choice), None, cx)
                 }))
             });
             // Un style par modèle rapide : le choisir retient son modèle.
             let quick = models.iter().filter(|(.., painted)| !painted).enumerate().map(|(i, &(id, name, _))| {
-                chip(("avatar-model", i), name, effect.is_none() && chosen == Some(id))
+                toggle(("avatar-model", i), name, effect.is_none() && chosen == Some(id))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_look(None, None, Some(id), cx)))
             });
             let scenes = Scene::ALL.into_iter().enumerate().filter(|_| painter.is_some()).map(|(i, choice)| {
-                chip(("avatar-scene", i), choice.label(), effect.is_none() && chosen == painter && scene == choice && !waiting)
+                toggle(("avatar-scene", i), choice.label(), effect.is_none() && chosen == painter && scene == choice && !waiting)
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_look(Some(choice), None, painter, cx)))
             });
-            let label = |text: &'static str| div().text_xs().text_color(rgb(0x909090)).child(text);
+            let label = |text: &'static str| div().text_xs().text_color(rgb(MUTED)).child(text);
             div()
                 .flex()
                 .flex_wrap()
@@ -336,7 +337,7 @@ impl Gallery {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .bg(rgba(0x000000c0))
+                .bg(rgba(BAR))
                 .children(looks)
                 .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(div().flex_1().min_w_0().child(avatar.note.clone().unwrap_or(hint)))
@@ -356,7 +357,7 @@ impl Gallery {
                 .when(ready, |bar| {
                     bar.child(
                         icon_button("avatar-save", "download", "Enregistrer l'avatar en PNG")
-                            .bg(rgb(0x2f4f7f))
+                            .bg(rgb(ACTIVE))
                             .on_click(cx.listener(|this, _, _, cx| this.export_avatar(cx))),
                     )
                 })),

@@ -1,12 +1,14 @@
 //! Visages sans nom, tous groupes confondus : sous chacun, on accepte d'un
 //! clic le prénom proposé, ou on en choisit ou crée un autre dans une liste.
 
-use super::closer::{TILE, name_option};
+use crate::ui::palette::{CARD, EDGE};
+use crate::ui::button::{button, Look, toggle};
+use super::closer::TILE;
+use super::names::{NameField, NameKey};
 use crate::app::UnnamedFace;
 use crate::domain::FaceId;
 use crate::ui::Gallery;
-use crate::ui::scope::tag;
-use crate::ui::text_input::{KeyOutcome, TextInput, typing};
+use crate::ui::text_input::typing;
 use crate::ui::thumbs::Source;
 use crate::ui::words;
 use gpui::{Context, KeyDownEvent, Window, anchored, deferred, div, prelude::*, px, rgb};
@@ -14,7 +16,7 @@ use std::collections::HashMap;
 
 /// Visages montrés à la fois.
 const PAGE: usize = 300;
-/// Largeur de la liste des prénoms, et hauteur avant qu'elle défile.
+/// Largeur de la liste des prénoms.
 const LIST: f32 = 280.0;
 
 pub(in crate::ui) struct Unnamed {
@@ -28,30 +30,7 @@ pub(in crate::ui) struct Unnamed {
 /// Liste déroulante des prénoms, ouverte sous un visage.
 struct NameList {
     face: FaceId,
-    typed: TextInput,
-    /// Prénoms connus et leur ressemblance, les plus ressemblants d'abord.
-    names: Vec<(String, Option<f32>)>,
-    /// Ligne choisie avec les flèches.
-    at: Option<usize>,
-}
-
-impl NameList {
-    /// Ligne que prend Entrée : celle des flèches, sinon le prénom tapé.
-    fn active(&self) -> Option<usize> {
-        self.at.or((!self.typed.text.trim().is_empty()).then_some(0))
-    }
-}
-
-/// Lignes de la liste quand `typed` est tapé : ce prénom lui-même d'abord,
-/// connu ou à créer, puis ceux qui le contiennent.
-fn offered(names: &[(String, Option<f32>)], typed: &str) -> Vec<(String, Option<f32>)> {
-    let (typed, lower) = (typed.trim(), typed.trim().to_lowercase());
-    let mut offered: Vec<_> = names.iter().filter(|(name, _)| name.to_lowercase().contains(&lower)).cloned().collect();
-    offered.sort_by_key(|(name, _)| lower.is_empty() || name.to_lowercase() != lower);
-    if !typed.is_empty() && !names.iter().any(|(name, _)| name.to_lowercase() == lower) {
-        offered.insert(0, (typed.to_string(), None));
-    }
-    offered
+    field: NameField,
 }
 
 impl Unnamed {
@@ -80,7 +59,7 @@ impl Gallery {
             match found {
                 Ok(faces) if faces.is_empty() => this.tell("Tous les visages assez nets ont un nom.".into()),
                 Ok(faces) => {
-                    this.close_face_screen(cx);
+                    this.uncover_grid(cx);
                     this.people.unnamed = Some(Unnamed { faces, from: 0, list: None });
                 }
                 Err(err) => this.tell(words::said(&err)),
@@ -111,7 +90,7 @@ impl Gallery {
 
     fn close_if_all_named(&mut self, cx: &mut Context<Self>) {
         if self.people.unnamed.as_ref().is_some_and(|unnamed| unnamed.faces.is_empty()) {
-            self.close_face_screen(cx);
+            self.uncover_grid(cx);
             self.tell("Tous les visages assez nets ont un nom.".into());
         }
     }
@@ -131,8 +110,8 @@ impl Gallery {
             self.grid.focus.focus(window, cx);
             return cx.notify();
         }
-        let list = NameList { face, typed: TextInput::new(cx), names: Vec::new(), at: None };
-        list.typed.focus(window, cx);
+        let list = NameList { face, field: NameField::new(cx) };
+        list.field.input.focus(window, cx);
         unnamed.list = Some(list);
         if let Some(media) = unnamed.faces.iter().find(|shown| shown.id == face).map(|shown| shown.media) {
             self.look_closer((face, media), cx);
@@ -140,7 +119,7 @@ impl Gallery {
         let library = self.library.clone();
         Self::background(cx, move || library.likely_names(Some(face)), move |this, names, cx| {
             if let Some(list) = this.name_list().filter(|list| list.face == face) {
-                list.names = names.unwrap_or_default();
+                list.field.known = names.unwrap_or_default();
                 cx.notify();
             }
         });
@@ -160,45 +139,19 @@ impl Gallery {
         let Some(unnamed) = &mut self.people.unnamed else { return };
         unnamed.retain(|shown| shown != face);
         self.grid.focus.focus(window, cx);
-        let library = self.library.clone();
-        Self::background(cx, move || library.give_face(face, &name), |this, given, cx| {
-            match given {
-                Ok(()) => this.face_corrected(),
-                Err(err) => this.report("L'enregistrement du nom", &err),
-            }
-            this.reload(cx);
-        });
+        self.correct_faces("L'enregistrement du nom", move |library| library.give_face(face, &name), cx);
         self.close_if_all_named(cx);
         cx.notify();
     }
 
     fn on_name_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(list) = self.name_list() else { return };
-        let count = offered(&list.names, &list.typed.text).len();
-        match event.keystroke.key.as_str() {
-            "down" if count > 0 => list.at = Some(list.at.map_or(0, |at| (at + 1) % count)),
-            "up" if count > 0 => list.at = Some(list.at.map_or(count - 1, |at| (at + count - 1) % count)),
-            _ => {
-                match list.typed.on_key(event, cx) {
-                    KeyOutcome::Submitted => {
-                        let chosen = list.active().and_then(|at| offered(&list.names, &list.typed.text).into_iter().nth(at));
-                        let face = list.face;
-                        if let Some((name, _)) = chosen {
-                            self.name_unnamed_face(face, name, window, cx);
-                        }
-                    }
-                    KeyOutcome::Cancelled => {
-                        let face = list.face;
-                        self.toggle_name_list(face, window, cx);
-                    }
-                    KeyOutcome::Edited => {
-                        list.at = None;
-                        cx.notify();
-                    }
-                    KeyOutcome::Ignored => {}
-                }
-                return;
-            }
+        let face = list.face;
+        match list.field.on_key(event, cx) {
+            NameKey::Chosen(name) => self.name_unnamed_face(face, name, window, cx),
+            NameKey::Cancelled => self.toggle_name_list(face, window, cx),
+            NameKey::Changed => {}
+            NameKey::Ignored => return,
         }
         cx.stop_propagation();
         cx.notify();
@@ -206,16 +159,12 @@ impl Gallery {
 
     fn render_name_list(&self, list: &NameList, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let face = list.face;
-        let rows = offered(&list.names, &list.typed.text).into_iter().enumerate().map(|(index, (name, score))| {
-            let known = list.names.iter().any(|(other, _)| *other == name);
-            let label = if known { name.clone() } else { format!("Créer « {name} »") };
-            name_option(index, label, score, list.active() == Some(index))
-                .on_click(cx.listener(move |this, _, window, cx| this.name_unnamed_face(face, name.clone(), window, cx)))
+        let typing = typing(cx, |this| this.name_list().map(|list| &mut list.field.input)).before(|this, _, cx| {
+            if let Some(list) = this.name_list() {
+                list.field.typed();
+                cx.notify();
+            }
         });
-        let field = list
-            .typed
-            .render("unnamed-name", "Chercher ou créer un prénom", window, typing(cx, |this| this.name_list().map(|list| &mut list.typed)))
-            .on_key_down(cx.listener(Self::on_name_list_key));
         let menu = div()
             .id("name-list")
             .occlude()
@@ -226,24 +175,16 @@ impl Gallery {
             .gap_1()
             .rounded_md()
             .border_1()
-            .border_color(rgb(0x5a5a5a))
-            .bg(rgb(0x1e1e1e))
+            .border_color(rgb(EDGE))
+            .bg(rgb(CARD))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if let Some(unnamed) = &mut this.people.unnamed {
                     unnamed.list = None;
                     cx.notify();
                 }
             }))
-            .child(field)
-            .child(
-                div()
-                    .id("name-list-rows")
-                    .max_h(px(LIST))
-                    .overflow_y_scroll()
-                    .role(gpui::Role::ListBox)
-                    .aria_label("Prénoms proposés")
-                    .children(rows),
-            );
+            .child(list.field.render_input("unnamed-name", window, typing).on_key_down(cx.listener(Self::on_name_list_key)))
+            .children(list.field.render_rows(cx, move |this, name, window, cx| this.name_unnamed_face(face, name, window, cx)));
         deferred(anchored().snap_to_window_with_margin(px(8.0)).child(menu))
     }
 
@@ -269,7 +210,7 @@ impl Gallery {
                     .face_tile((id, face.media), None, "Visage sans nom : choisir un prénom".to_string(), cx)
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_name_list(id, window, cx)));
                 let more = |label: &str| {
-                    tag(("face-names", id as usize), label.to_string(), open.is_some())
+                    toggle(("face-names", id as usize), label.to_string(), open.is_some())
                         .text_xs()
                         .on_click(cx.listener(move |this, _, window, cx| this.toggle_name_list(id, window, cx)))
                 };
@@ -277,7 +218,7 @@ impl Gallery {
                 let choice = match face.likely.clone() {
                     Some(name) => choice
                         .child(
-                            tag(("face-likely", id as usize), format!("{name} ?"), false)
+                            button(("face-likely", id as usize), format!("{name} ?"), Look::Plain)
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
@@ -302,29 +243,14 @@ impl Gallery {
         let mut buttons = Vec::new();
         if from > 0 {
             let back = from.saturating_sub(PAGE);
-            buttons.push(tag(("unnamed-back", 0), format!("{PAGE} précédents"), false).on_click(cx.listener(move |this, _, _, cx| this.turn_unnamed_page(back, cx))));
+            buttons.push(button("unnamed-back", format!("{PAGE} précédents"), Look::Plain).on_click(cx.listener(move |this, _, _, cx| this.turn_unnamed_page(back, cx))));
         }
         let next = from + PAGE;
         if next < total {
             let label = words::count(PAGE.min(total - next), "suivant");
-            buttons.push(tag(("unnamed-next", 0), label, false).on_click(cx.listener(move |this, _, _, cx| this.turn_unnamed_page(next, cx))));
+            buttons.push(button("unnamed-next", label, Look::Plain).on_click(cx.listener(move |this, _, _, cx| this.turn_unnamed_page(next, cx))));
         }
 
         Some(self.face_screen("unnamed-faces", said, buttons, tiles, self.render_closer(), cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_list_narrows_to_what_is_typed_and_can_create_a_name() {
-        let names = [("Maïa".to_string(), Some(0.7)), ("Maï".to_string(), Some(0.5)), ("Paulette".to_string(), None)];
-        let shown = |typed: &str| -> Vec<String> { offered(&names, typed).into_iter().map(|(name, _)| name).collect() };
-        assert_eq!(shown(""), ["Maïa", "Maï", "Paulette"]);
-        assert_eq!(shown(" maï "), ["Maï", "Maïa"]);
-        assert_eq!(shown("Zoé"), ["Zoé"]);
-        assert_eq!(shown("paul"), ["paul", "Paulette"]);
     }
 }

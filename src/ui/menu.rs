@@ -1,6 +1,8 @@
 //! Menu contextuel d'une vignette ou d'un portrait : clic droit, touche Menu ou Maj+F10.
 
+use super::palette::{ACTIVE, CARD, EDGE, ERROR, HOVER, LINE, MUTED};
 use super::Gallery;
+use super::words::COMMAND_KEY;
 use super::clipboard::{self, Pasteable};
 use crate::domain::{MediaId, PersonId};
 use gpui::{
@@ -148,7 +150,7 @@ impl Gallery {
             Command::Similar => "Photos qui ressemblent".into(),
             Command::NotOnPhoto => {
                 let name = self.filtered_person().and_then(|person| person.name.clone());
-                format!("{} n'est pas sur cette photo", name.unwrap_or_else(|| "Cette personne".into()))
+                format!("Ce n'est pas {}", name.unwrap_or_else(|| "cette personne".into()))
             }
             Command::IsRather(rank) => {
                 let other = menu.others.get(rank).map(String::as_str).unwrap_or_default();
@@ -231,7 +233,7 @@ impl Gallery {
     }
 
     fn turn(&mut self, ids: Vec<MediaId>, quarter_turns: u8, cx: &mut Context<Self>) {
-        self.notice = Some(format!("Rotation : {} en cours…", super::words::count(ids.len(), "photo")));
+        self.tell(format!("Rotation : {} en cours…", super::words::count(ids.len(), "photo")));
         let library = self.library.clone();
         let done = ids.clone();
         Self::background(cx, move || library.turn(&ids, quarter_turns), move |this, result, cx| {
@@ -240,7 +242,7 @@ impl Gallery {
                     this.thumbs.forget(&done);
                     let turned = super::words::count(done.len(), "photo pivotée");
                     let kept = done.len() - written;
-                    this.notice = Some(match (written, kept) {
+                    this.tell(match (written, kept) {
                         (_, 0) => format!("{turned}. La rotation est écrite dans le fichier, sans toucher aux pixels."),
                         (0, _) => format!("{turned}. Le fichier n'est pas modifié (RAW, format sans orientation ou fichier protégé) : Photodex garde la rotation."),
                         _ => format!("{turned} : {written} dans leur fichier, {kept} gardées par Photodex sans modifier le fichier (RAW, format sans orientation ou fichier protégé)."),
@@ -254,14 +256,14 @@ impl Gallery {
 
     /// Refait vignette et analyses, utile quand une vignette reste grise.
     fn reindex(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
-        self.notice = Some(format!("Réindexation : {} en cours…", super::words::count(ids.len(), "photo")));
+        self.tell(format!("Réindexation : {} en cours…", super::words::count(ids.len(), "photo")));
         let library = self.library.clone();
         let done = ids.clone();
         Self::background(cx, move || library.reindex(&ids), move |this, result, cx| {
             match result {
                 Ok(()) => {
                     this.thumbs.forget(&done);
-                    this.notice = Some(format!("{}.", super::words::count(done.len(), "photo réindexée")));
+                    this.tell(format!("{}.", super::words::count(done.len(), "photo réindexée")));
                 }
                 Err(err) => this.report("La réindexation", &err),
             }
@@ -280,7 +282,7 @@ impl Gallery {
         let copied = self.library.media_paths(ids).and_then(|paths| clipboard::put_files(&paths, cx));
         match copied {
             Ok(()) => {
-                self.notice = Some(format!(
+                self.tell(format!(
                     "{} dans le presse-papiers : collez dans l'Explorateur, un message ou une autre application.",
                     super::words::count(ids.len(), "photo copiée")
                 ));
@@ -293,10 +295,10 @@ impl Gallery {
     /// Colle les fichiers ou l'image du presse-papiers dans le dossier de la photo `beside`.
     pub(super) fn paste_beside(&mut self, beside: MediaId, cx: &mut Context<Self>) {
         let Some(pasteable) = clipboard::pasteable(cx) else {
-            self.notice = Some("Rien à coller : copiez d'abord des photos ou une image.".into());
+            self.tell("Rien à coller : copiez d'abord des photos ou une image.".into());
             return cx.notify();
         };
-        self.notice = Some("Copie en cours…".into());
+        self.tell("Copie en cours…".into());
         cx.notify();
         let library = self.library.clone();
         Self::background(
@@ -309,7 +311,7 @@ impl Gallery {
                 },
             },
             |this, (pasted, failure), cx| {
-                this.notice = Some(match (pasted.len(), failure) {
+                this.tell(match (pasted.len(), failure) {
                     (0, None) => "Rien n'a été collé : le presse-papiers ne contient ni photo ni vidéo.".to_string(),
                     (n, None) => format!("{} dans le dossier ; elles apparaissent après l'indexation.", super::words::count(n, "copie faite")),
                     (n, Some(err)) => format!("{}. Échec pour le reste : {}", super::words::count(n, "copie faite"), super::words::said(&err)),
@@ -348,8 +350,8 @@ impl Gallery {
             let label = self.label(command, menu);
             let key = match command {
                 Command::Open | Command::ShowPerson => "Entrée",
-                Command::Copy => "Ctrl+C",
-                Command::Paste => "Ctrl+V",
+                Command::Copy => const_format::concatcp!(COMMAND_KEY, "+C"),
+                Command::Paste => const_format::concatcp!(COMMAND_KEY, "+V"),
                 Command::Favourite => "F",
                 Command::NotOnPhoto => "R",
                 Command::Trash => "Suppr",
@@ -365,7 +367,7 @@ impl Gallery {
                 .role(gpui::Role::MenuItem)
                 .aria_label(label.clone())
                 .aria_selected(position == menu.cursor)
-                .when(gap, |item| item.mt_1().border_t_1().border_color(rgb(0x3a3a3a)).pt_1())
+                .when(gap, |item| item.mt_1().border_t_1().border_color(rgb(LINE)).pt_1())
                 .child(
                     div()
                         .id(("menu-row", position))
@@ -376,11 +378,11 @@ impl Gallery {
                         .py_1()
                         .rounded_sm()
                         .cursor_pointer()
-                        .when(position == menu.cursor, |row| row.bg(rgb(0x2f4f7f)))
-                        .hover(|row| row.bg(rgb(0x3a3a3a)))
-                        .when(command == Command::Trash, |row| row.text_color(rgb(0xf08080)))
+                        .when(position == menu.cursor, |row| row.bg(rgb(ACTIVE)))
+                        .hover(|row| row.bg(rgb(HOVER)))
+                        .when(command == Command::Trash, |row| row.text_color(rgb(ERROR)))
                         .child(div().flex_1().child(label))
-                        .child(div().text_xs().text_color(rgb(0x909090)).child(key))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(key))
                         .on_mouse_move(cx.listener(move |this, _, _, cx| {
                             if let Some(menu) = this.menu.as_mut().filter(|menu| menu.cursor != position) {
                                 menu.cursor = position;
@@ -406,9 +408,9 @@ impl Gallery {
             .flex_col()
             .p_1()
             .rounded_md()
-            .bg(rgb(0x262626))
+            .bg(rgb(CARD))
             .border_1()
-            .border_color(rgb(0x4a4a4a))
+            .border_color(rgb(EDGE))
             .shadow_lg()
             .children(items);
         Some(deferred(anchored().position(menu.at).snap_to_window_with_margin(px(8.0)).child(card)).priority(1))

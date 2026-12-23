@@ -1,6 +1,6 @@
 //! Détourage du sujet principal par le modèle BiRefNet (ONNX, local).
 
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::Picture;
 use crate::domain::cutout::Mask;
 use crate::domain::ports::SubjectCutter;
@@ -32,14 +32,7 @@ pub(super) fn planes(picture: &Picture, side: u32, mean: [f32; 3], std: [f32; 3]
     let rgba = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone())
         .context("dimensions incohérentes")?;
     let resized = image::imageops::resize(&rgba, side, side, FilterType::Triangle);
-    let plane = (side * side) as usize;
-    let mut input = vec![0f32; 3 * plane];
-    for (i, pixel) in resized.pixels().enumerate() {
-        for c in 0..3 {
-            input[c * plane + i] = (pixel[c] as f32 / 255.0 - mean[c]) / std[c];
-        }
-    }
-    Ok(input)
+    Ok(onnx::planes(resized.pixels().map(|pixel| pixel.0), onnx::RGB, |v, c| (v as f32 / 255.0 - mean[c]) / std[c]))
 }
 
 impl SubjectCutter for BiRefNet {

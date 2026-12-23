@@ -2,7 +2,7 @@
 //! les images à l'indexation, les requêtes à la recherche. Les deux modèles
 //! projettent dans le même espace, où image et texte se comparent directement.
 
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::ports::{Analyzer, ImageEncoder, TextEncoder};
 use crate::domain::{Finding, Media, Picture};
 use anyhow::{Result, anyhow, ensure};
@@ -52,15 +52,7 @@ impl SiglipImages {
 
     fn planes(image: image::DynamicImage) -> Vec<f32> {
         let image = image.resize_exact(SIZE, SIZE, image::imageops::FilterType::Triangle).to_rgb8();
-        let plane = (SIZE * SIZE) as usize;
-        let mut input = vec![0f32; 3 * plane];
-        for (x, y, pixel) in image.enumerate_pixels() {
-            let i = (y * SIZE + x) as usize;
-            for c in 0..3 {
-                input[c * plane + i] = pixel[c] as f32 / 127.5 - 1.0;
-            }
-        }
-        input
+        onnx::planes(image.pixels().map(|pixel| pixel.0), onnx::RGB, |v, _| v as f32 / 127.5 - 1.0)
     }
 
     /// Empreintes d'un lot d'images prétraitées, en une seule inférence.

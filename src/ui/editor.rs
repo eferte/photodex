@@ -1,12 +1,15 @@
 //! Panneau de retouche de la visionneuse. Les retouches ne touchent jamais
 //! l'original : elles s'appliquent à l'aperçu, puis à une copie enregistrée.
 
+use super::palette::{ACCENT, BACKGROUND, FOCUS, LINE, MUTED, TEXT};
+use super::button::{button, Look, toggle};
 use super::Gallery;
+use super::words::{COMMAND_KEY, REDO_KEYS};
 use super::icons::icon_button;
 use super::viewer::PANEL;
 use crate::domain::edit::{Adjustments, Filter};
 use gpui::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Stateful, Window, div,
+    Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window, div,
     prelude::*, px, rgb,
 };
 
@@ -36,22 +39,6 @@ impl Slider {
             _ => (-100, 100),
         }
     }
-}
-
-pub(super) fn chip(id: (&'static str, usize), label: &'static str, active: bool) -> Stateful<gpui::Div> {
-    let chip = div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(if active { rgb(0x2f4f7f) } else { rgb(0x2a2a2a) })
-        .hover(|style| style.bg(rgb(0x4a4a4a)))
-        .child(label);
-    super::icons::reachable(chip, label)
-        .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
-        // L'état actif se voit aussi au contour, pas seulement à la couleur du fond.
-        .when(active, |element| element.border_color(rgb(0x8ab4f8)))
 }
 
 impl Gallery {
@@ -184,7 +171,7 @@ impl Gallery {
             .border_2()
             .border_color(gpui::rgba(0x00000000))
             .tab_index(0)
-            .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
+            .focus_visible(|style| style.border_color(rgb(FOCUS)))
             .role(gpui::Role::Slider)
             .aria_label(label)
             .aria_numeric_value(self.slider_value(slider) as f64)
@@ -221,7 +208,7 @@ impl Gallery {
                     .w_full()
                     .h(px(4.0))
                     .rounded_full()
-                    .bg(rgb(0x3a3a3a)),
+                    .bg(rgb(LINE)),
             )
             .child(
                 div()
@@ -231,7 +218,7 @@ impl Gallery {
                     .w(px(position * (TRACK - KNOB) + KNOB / 2.0))
                     .h(px(4.0))
                     .rounded_full()
-                    .bg(rgb(0x4a8fe0)),
+                    .bg(rgb(ACCENT)),
             )
             .child(
                 div()
@@ -240,7 +227,7 @@ impl Gallery {
                     .left(px(position * (TRACK - KNOB)))
                     .size(px(KNOB))
                     .rounded_full()
-                    .bg(rgb(0xe0e0e0)),
+                    .bg(rgb(TEXT)),
             );
         div()
             .flex()
@@ -250,7 +237,7 @@ impl Gallery {
                 div()
                     .flex()
                     .child(div().flex_1().child(label))
-                    .child(div().text_color(rgb(0x909090)).child(shown)),
+                    .child(div().text_color(rgb(MUTED)).child(shown)),
             )
             .child(track)
     }
@@ -258,10 +245,10 @@ impl Gallery {
     pub(super) fn render_editor(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let a = self.viewer.adjustments;
         let filter = |id: usize, label: &'static str, filter: Filter, cx: &mut Context<Self>| {
-            chip(("filter", id), label, a.filter == filter)
+            toggle(("filter", id), label, a.filter == filter)
                 .on_click(cx.listener(move |this, _, _, cx| this.adjust(|a| a.filter = filter, cx)))
         };
-        let section = |title: &'static str| div().pt_2().text_xs().text_color(rgb(0x909090)).child(title);
+        let section = |title: &'static str| div().pt_2().text_xs().text_color(rgb(MUTED)).child(title);
 
         div()
             .id("editor")
@@ -275,7 +262,7 @@ impl Gallery {
             .flex_col()
             .gap_2()
             .p_3()
-            .bg(rgb(0x1a1a1a))
+            .bg(rgb(BACKGROUND))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     this.slide(event.position.x, window, cx);
@@ -289,11 +276,11 @@ impl Gallery {
                     .flex()
                     .gap_1()
                     .child(
-                        icon_button("edit-undo", "undo-2", "Annuler la dernière retouche (Cmd+Z ou Ctrl+Z)")
+                        icon_button("edit-undo", "undo-2", const_format::concatcp!("Annuler la dernière retouche (", COMMAND_KEY, "+Z)"))
                             .on_click(cx.listener(|this, _, _, cx| this.undo(false, cx))),
                     )
                     .child(
-                        icon_button("edit-redo", "redo-2", "Rétablir (Cmd+Maj+Z ou Ctrl+Y)")
+                        icon_button("edit-redo", "redo-2", const_format::concatcp!("Rétablir (", REDO_KEYS, ")"))
                             .on_click(cx.listener(|this, _, _, cx| this.undo(true, cx))),
                     ),
             )
@@ -302,18 +289,18 @@ impl Gallery {
                 div()
                     .flex()
                     .gap_2()
-                    .child(chip(("turn", 0), "⟲ Gauche", false).on_click(cx.listener(
+                    .child(button(("turn", 0usize), "⟲ Gauche", Look::Plain).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.quarter_turns = (a.quarter_turns + 3) % 4, cx),
                     )))
-                    .child(chip(("turn", 1), "⟳ Droite", false).on_click(cx.listener(
+                    .child(button(("turn", 1usize), "⟳ Droite", Look::Plain).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.quarter_turns = (a.quarter_turns + 1) % 4, cx),
                     )))
-                    .child(chip(("turn", 2), "Miroir", a.mirrored).on_click(cx.listener(
+                    .child(toggle(("turn", 2usize), "Miroir", a.mirrored).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.mirrored = !a.mirrored, cx),
                     ))),
             )
             .child(section("LUMIÈRE ET COULEUR"))
-            .child(div().flex().child(chip(("auto", 0), "Tons automatiques", a.auto_tones).on_click(
+            .child(div().flex().child(toggle("auto", "Tons automatiques", a.auto_tones).on_click(
                 cx.listener(|this, _, _, cx| this.adjust(|a| a.auto_tones = !a.auto_tones, cx)),
             )))
             .child(self.slider("brightness", "Luminosité", Slider::Brightness, cx))
@@ -338,13 +325,13 @@ impl Gallery {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(chip(("sharpen", 0), "Netteté", a.sharpen).on_click(cx.listener(
+                    .child(toggle("sharpen", "Netteté", a.sharpen).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.sharpen = !a.sharpen, cx),
                     )))
-                    .child(chip(("despeckle", 0), "Poussières", a.despeckle).on_click(cx.listener(
+                    .child(toggle("despeckle", "Poussières", a.despeckle).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.despeckle = !a.despeckle, cx),
                     )))
-                    .child(chip(("denoise", 0), "Réduire le grain", a.denoise).on_click(cx.listener(
+                    .child(toggle("denoise", "Réduire le grain", a.denoise).on_click(cx.listener(
                         |this, _, _, cx| this.adjust(|a| a.denoise = !a.denoise, cx),
                     ))),
             )
@@ -354,7 +341,7 @@ impl Gallery {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(chip(("erase", 0), "Gomme", self.viewer.erasing).on_click(cx.listener(
+                    .child(toggle(("erase", 0usize), "Gomme", self.viewer.erasing).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.viewer.erasing = !this.viewer.erasing;
                             cx.notify();
@@ -362,11 +349,11 @@ impl Gallery {
                     )))
                     // Réglage de la gomme : n'a de sens qu'une fois la gomme en main.
                     .children(self.viewer.erasing.then(|| {
-                        chip(("erase", 2), "Intelligente", self.viewer.smart_erase)
+                        toggle(("erase", 2usize), "Intelligente", self.viewer.smart_erase)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_smart_erase(cx)))
                     }))
                     .children((!self.viewer.strokes.is_empty()).then(|| {
-                        chip(("erase", 1), "Annuler le dernier trait", false).on_click(cx.listener(
+                        button(("erase", 1usize), "Annuler le dernier trait", Look::Plain).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.remember();
                                 this.viewer.strokes.pop();
@@ -378,7 +365,7 @@ impl Gallery {
             .children(self.viewer.erasing.then(|| {
                 div()
                     .text_xs()
-                    .text_color(rgb(0x909090))
+                    .text_color(rgb(MUTED))
                     .child(if self.viewer.smart_erase {
                         "Passez sur ce qu'il faut effacer : un modèle réinvente ce qui se trouvait derrière."
                     } else {
@@ -395,17 +382,17 @@ impl Gallery {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(chip(("reset", 0), "Réinitialiser", false).on_click(cx.listener(
+                    .child(button("reset", "Réinitialiser", Look::Plain).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.adjust(|a| *a = Adjustments::default(), cx);
                             this.viewer.strokes.clear();
                             this.apply_strokes(None, cx);
                         },
                     )))
-                    .child(chip(("save", 0), "Enregistrer une copie", true).on_click(cx.listener(
+                    .child(button(("save", 0usize), "Enregistrer une copie", Look::Main).on_click(cx.listener(
                         |this, _, _, cx| this.save_copy(cx),
                     )))
-                    .child(chip(("save", 1), "Agrandir…", false).on_click(cx.listener(
+                    .child(button(("save", 1usize), "Agrandir…", Look::Plain).on_click(cx.listener(
                         |this, _, _, cx| this.open_chooser(super::parallax::UPSCALE, cx),
                     ))),
             )

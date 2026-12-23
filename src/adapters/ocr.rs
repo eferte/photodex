@@ -3,7 +3,7 @@
 //! second les lit.
 
 use super::imaging::working_of;
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::ports::Analyzer;
 use crate::domain::{Finding, Media, MediaKind};
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -98,23 +98,17 @@ fn zones(detector: &mut Session, image: &RgbImage) -> Result<Vec<Zone>> {
     let round = |length: u32| (((length as f32 * scale) as u32).max(DETECT_STEP) / DETECT_STEP * DETECT_STEP) as usize;
     let (w, h) = (round(image.width()), round(image.height()));
     let small = image::imageops::resize(image, w as u32, h as u32, FilterType::Triangle);
-    let plane = w * h;
-    let mut input = vec![0f32; 3 * plane];
-    for (i, pixel) in small.pixels().enumerate() {
-        // Le modèle attend les couleurs dans l'ordre bleu, vert, rouge.
-        for c in 0..3 {
-            input[c * plane + i] = (pixel[2 - c] as f32 / 255.0 - MEAN[c]) / STD[c];
-        }
-    }
+    // Le modèle attend les couleurs dans l'ordre bleu, vert, rouge.
+    let input = onnx::planes(small.pixels().map(|pixel| pixel.0), onnx::BGR, |v, c| (v as f32 / 255.0 - MEAN[c]) / STD[c]);
     let tensor = Tensor::from_array(([1, 3, h, w], input)).map_err(|e| anyhow!("{e}"))?;
     let outputs = detector.run(ort::inputs!["x" => tensor]).map_err(|e| anyhow!("{e}"))?;
     let (_, scores) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-    ensure!(scores.len() == plane, "sortie inattendue du repérage de texte");
+    ensure!(scores.len() == w * h, "sortie inattendue du repérage de texte");
 
     // Chaque tache de points « encre » qui se touchent est une zone.
-    let mut seen = vec![false; plane];
+    let mut seen = vec![false; w * h];
     let mut found = Vec::new();
-    for start in 0..plane {
+    for start in 0..w * h {
         if seen[start] || scores[start] < INK {
             continue;
         }
@@ -162,13 +156,7 @@ fn line(reader: &mut Session, characters: &[String], image: &RgbImage, (x, y, wi
     let w = ((LINE_HEIGHT * width) as f32 / height as f32).round().clamp(16.0, LINE_WIDTH as f32) as usize;
     let h = LINE_HEIGHT as usize;
     let small = image::imageops::resize(&crop, w as u32, LINE_HEIGHT, FilterType::Triangle);
-    let plane = w * h;
-    let mut input = vec![0f32; 3 * plane];
-    for (i, pixel) in small.pixels().enumerate() {
-        for c in 0..3 {
-            input[c * plane + i] = (pixel[2 - c] as f32 / 255.0 - 0.5) / 0.5;
-        }
-    }
+    let input = onnx::planes(small.pixels().map(|pixel| pixel.0), onnx::BGR, |v, _| (v as f32 / 255.0 - 0.5) / 0.5);
     let tensor = Tensor::from_array(([1, 3, h, w], input)).map_err(|e| anyhow!("{e}"))?;
     let outputs = reader.run(ort::inputs!["x" => tensor]).map_err(|e| anyhow!("{e}"))?;
     let (shape, scores) = outputs[0].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;

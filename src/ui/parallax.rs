@@ -1,5 +1,6 @@
 //! Effet de parallaxe dans la visionneuse.
 
+use super::palette::{ACTIVE, BAR, SOFT};
 use super::Gallery;
 use super::viewer::Mode;
 use super::icons::icon_button;
@@ -178,16 +179,16 @@ impl Gallery {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .bg(rgba(0x000000c0))
+                .bg(rgba(BAR))
                 .child(div().flex_1().min_w_0().child(parallax.note.clone().unwrap_or(hint)))
-                .child(div().text_xs().text_color(rgb(0xc0c0c0)).child(model))
+                .child(div().text_xs().text_color(rgb(SOFT)).child(model))
                 .child(icon_button("parallax-model", "settings", "Changer de modèle de relief").on_click(
                     cx.listener(|this, _, _, cx| this.open_chooser(DEPTH, cx)),
                 ))
                 .when(parallax.scene.is_some(), |bar| {
                     bar.child(
                         icon_button("parallax-save", "file-code", "Enregistrer en page HTML autonome")
-                            .bg(rgb(0x2f4f7f))
+                            .bg(rgb(ACTIVE))
                             .on_click(cx.listener(|this, _, _, cx| this.export_parallax(cx))),
                     )
                 }),

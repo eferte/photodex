@@ -2,9 +2,10 @@
 //! d'outils — ajouter ou retirer un objet d'un clic, peindre, gommer — puis
 //! on l'enregistre sur fond transparent.
 
+use super::palette::{ACTIVE, BAR, EDGE, HOVER, MUTED};
 use super::Gallery;
 use super::viewer::Mode;
-use super::icons::{ACTIVE, icon_button};
+use super::icons::icon_button;
 use super::viewer::to_render_image;
 use crate::domain::Picture;
 use crate::domain::cutout::{Click, Mask, preview};
@@ -327,7 +328,7 @@ impl Gallery {
                 .aria_selected(cutout.tool == tool)
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_tool(tool, cx)))
         };
-        let line = || div().h(px(1.0)).my_1().bg(rgb(0x4a4a4a));
+        let line = || div().h(px(1.0)).my_1().bg(rgb(HOVER));
         let selected = cutout.mask.is_some();
         Some(
             div()
@@ -344,7 +345,7 @@ impl Gallery {
                 .rounded_lg()
                 .bg(rgba(0x202020f0))
                 .border_1()
-                .border_color(rgb(0x4a4a4a))
+                .border_color(rgb(EDGE))
                 .child(tool("tool-add", "circle-plus", "Ajouter un objet d'un clic", Tool::Add, cx))
                 .child(tool("tool-remove", "circle-minus", "Retirer un objet d'un clic", Tool::Remove, cx))
                 .child(tool("tool-brush", "brush", "Pinceau : peindre ce qu'il faut garder", Tool::Brush, cx))
@@ -356,7 +357,7 @@ impl Gallery {
                             icon_button("brush-larger", "plus", "Pinceau plus large")
                                 .on_click(cx.listener(|this, _, _, cx| this.resize_brush(1, cx))),
                         )
-                        .child(div().text_xs().text_color(rgb(0x909090)).child(self.viewer.brush.to_string()))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(self.viewer.brush.to_string()))
                         .child(
                             icon_button("brush-smaller", "minus", "Pinceau plus fin")
                                 .on_click(cx.listener(|this, _, _, cx| this.resize_brush(-1, cx))),
@@ -400,6 +401,6 @@ impl Gallery {
     pub(super) fn render_cutout_bar(&self) -> Option<impl IntoElement + use<>> {
         let cutout = self.viewer.cutout()?;
         let text = cutout.note.clone().unwrap_or_else(|| cutout.tool.hint().to_string());
-        Some(div().absolute().bottom_0().left_0().right_0().px_3().py_2().bg(rgba(0x000000c0)).child(text))
+        Some(div().absolute().bottom_0().left_0().right_0().px_3().py_2().bg(rgba(BAR)).child(text))
     }
 }

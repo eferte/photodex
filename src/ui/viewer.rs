@@ -1,10 +1,13 @@
 //! Visionneuse : une photo par-dessus la grille, entière par défaut, avec zoom,
 //! déplacement, visages nommables et panneau de retouche ([`super::editor`]).
 
+use super::palette::{ACTIVE, BACKGROUND, BAR, CARD, LINE, MUTED};
+use super::button::{button, Look};
 use super::Gallery;
-use super::icons::{ACTIVE, busy_overlay, icon_button, separator};
+use super::icons::{busy_overlay, icon_button, separator};
 use super::lens::{self, Lens};
-use super::text_input::{TextInput, typing};
+use super::people::names::NameField;
+use super::text_input::typing;
 use super::editor::Slider;
 use crate::domain::edit::{self, Adjustments, Stroke};
 use crate::domain::{FaceId, FaceTag, MediaId, Picture};
@@ -30,9 +33,6 @@ const PAN_STEP: f32 = 80.0;
 const MAX_ZOOM: f32 = 12.0;
 /// Côté minimal, en pixels d'écran, d'un cadre de visage tracé à la main.
 const MIN_DRAWN: f32 = 8.0;
-
-/// Nombre de prénoms proposés sous le champ du nom.
-const MAX_NAME_CHOICES: usize = 8;
 
 /// Visage dont on saisit le nom.
 #[derive(Clone, Copy, PartialEq)]
@@ -101,14 +101,7 @@ pub struct Viewer {
     drawing: bool,
     /// Coins du cadre en cours de tracé, en pixels de la zone d'affichage.
     draft: Option<((f32, f32), (f32, f32))>,
-    face_name: TextInput,
-    /// Prénoms proposés pour le visage à nommer, les plus probables d'abord,
-    /// avec leur ressemblance quand elle est connue.
-    name_choices: Vec<(String, Option<f32>)>,
-    /// Prénom de la liste sous le curseur du clavier.
-    name_choice: Option<usize>,
-    /// Vrai dès que le champ a été modifié : la liste suit alors ce qui est tapé.
-    name_typed: bool,
+    face_name: NameField,
     pub(super) adjustments: Adjustments,
     /// Dernier message de l'éditeur (copie enregistrée, erreur).
     pub(super) message: Option<String>,
@@ -216,10 +209,7 @@ impl Viewer {
             naming: None,
             drawing: false,
             draft: None,
-            face_name: TextInput::new(cx),
-            name_choices: Vec::new(),
-            name_choice: None,
-            name_typed: false,
+            face_name: NameField::new(cx),
             adjustments: Adjustments::default(),
             message: None,
             focus: cx.focus_handle(),
@@ -242,27 +232,6 @@ impl Viewer {
     pub(super) fn reset_view(&mut self) {
         self.lens = Lens::default();
     }
-}
-
-/// Bouton rouge de la barre de nommage : une ligne, à sa taille, avec bord et survol.
-fn refusal(id: &'static str, label: String) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .border_2()
-        .border_color(rgb(0xc05050))
-        .tab_index(0)
-        .focus_visible(|style| style.border_color(rgb(super::icons::FOCUS)))
-        .role(gpui::Role::Button)
-        .aria_label(label.clone())
-        .bg(rgb(0x7a2626))
-        .hover(|style| style.bg(rgb(0xa03434)))
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .child(format!("✕ {label}"))
 }
 
 /// Position de la souris dans la zone d'affichage (sous l'en-tête).
@@ -472,15 +441,15 @@ impl Gallery {
         let (_, details) = self.viewer.info.as_ref()?;
         let rows = details.iter().map(|(label, value)| {
             if value.is_empty() {
-                return div().pt_3().text_xs().text_color(rgb(0x909090)).child(label.to_uppercase());
+                return div().pt_3().text_xs().text_color(rgb(MUTED)).child(label.to_uppercase());
             }
             div()
                 .flex()
                 .flex_col()
-                .child(div().text_xs().text_color(rgb(0x909090)).child(label.clone()))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label.clone()))
                 .child(div().child(value.clone()))
         });
-        let panel = div().id("info").w(px(PANEL)).h_full().p_3().flex().flex_col().gap_2().bg(rgb(0x1a1a1a)).children(rows);
+        let panel = div().id("info").w(px(PANEL)).h_full().p_3().flex().flex_col().gap_2().bg(rgb(BACKGROUND)).children(rows);
         Some(super::scroll::scrolled(panel, &self.info_scroll).flex_shrink_0().h_full())
     }
 
@@ -551,7 +520,7 @@ impl Gallery {
     pub(super) fn leave_to(&mut self, next: Option<MediaId>, window: &mut Window, cx: &mut Context<Self>) {
         let viewer = &self.viewer;
         match (viewer.adjustments, viewer.strokes.len()) != viewer.kept {
-            true => self.ask(super::selection::Confirm::LeaveEdits(next), window, cx),
+            true => self.ask(super::question::Confirm::LeaveEdits(next), window, cx),
             false => self.show(next, cx),
         }
     }
@@ -585,16 +554,14 @@ impl Gallery {
             return;
         }
         let modifiers = event.keystroke.modifiers;
-        if self.confirm_key(&event.keystroke.key, cx) {
-            return;
-        }
         if event.keystroke.key == "escape" && self.close_chooser(cx) {
             return;
         }
-        if (modifiers.platform || modifiers.control) && event.keystroke.key == "z" {
+        let redo = modifiers.shift || event.keystroke.key == "y";
+        if (modifiers.platform || modifiers.control) && matches!(event.keystroke.key.as_str(), "z" | "y") {
             // Pendant l'effet de parallaxe, il n'y a pas de retouche à annuler.
             let effect = self.viewer.in_effect();
-            return if !effect { self.undo(modifiers.shift, cx) };
+            return if !effect { self.undo(redo, cx) };
         }
         match event.keystroke.key.as_str() {
             "escape" if self.viewer.parallax().is_some() => self.leave_parallax(cx),
@@ -702,10 +669,7 @@ impl Gallery {
             return;
         }
         let bounds = [(x0 - left) / width, (y0 - top) / height, (x1 - x0) / width, (y1 - y0) / height];
-        self.viewer.face_name.text.clear();
-        self.viewer.naming = Some(Naming::Drawn(bounds));
-        self.viewer.face_name.focus(window, cx);
-        self.load_name_choices(None, cx);
+        self.name_face_as(Naming::Drawn(bounds), String::new(), window, cx);
     }
 
     fn on_viewer_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -822,25 +786,15 @@ impl Gallery {
 
         // Nom actuel du visage en cours de nommage, s'il en a un.
         let named = match self.viewer.naming {
-            Some(Naming::Known(face)) => {
-                self.viewer.faces.iter().find(|tag| tag.id == face).and_then(|tag| tag.name.clone())
-            }
+            Some(Naming::Known(face)) => self.named_face(face),
             _ => None,
         };
+        let unknown = named.is_none() && matches!(self.viewer.naming, Some(Naming::Known(_)));
         // Sous la barre d'outils plutôt que dedans : elle n'a pas la place
         // d'accueillir un champ sans pousser ses boutons hors de la fenêtre.
-        let choices: Vec<_> = self
-            .offered_names()
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, score))| {
-                super::people::closer::name_option(index, name, score, self.viewer.name_choice == Some(index))
-                    .on_click(cx.listener(move |this, _, window, cx| this.choose_name(index, window, cx)))
-            })
-            .collect();
         // Dessinée en dernier, pour passer devant la photo ; elle arrête les
         // clics, qui sinon déplaceraient la photo dessous.
-        let choices = (!choices.is_empty()).then(|| {
+        let choices = self.viewer.face_name.render_rows(cx, Self::submit_face_name).map(|rows| {
             gpui::deferred(
                 div()
                     .id("name-choices")
@@ -853,11 +807,9 @@ impl Gallery {
                     .py_1()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(0x3a3a3a))
-                    .bg(rgb(0x1e1e1e))
-                    .role(gpui::Role::ListBox)
-                    .aria_label("Prénoms proposés")
-                    .children(choices),
+                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD))
+                    .child(rows),
             )
         });
         let naming = self.viewer.naming.is_some().then(|| {
@@ -873,7 +825,7 @@ impl Gallery {
                 .items_center()
                 .gap_2()
                 .py_2()
-                .bg(gpui::rgba(0x000000c0))
+                .bg(gpui::rgba(BAR))
                 .child("Qui est-ce ?")
                 .child(
                     div()
@@ -881,17 +833,27 @@ impl Gallery {
                         .child(
                             self.viewer
                                 .face_name
-                                .render("face-name", "Prénom", window, typing(cx, |this| Some(&mut this.viewer.face_name)).before(Self::face_name_typed))
+                                .render_input(
+                                    "face-name",
+                                    window,
+                                    typing(cx, |this| Some(&mut this.viewer.face_name.input)).before(|this, _, cx| {
+                                        this.viewer.face_name.typed();
+                                        cx.notify();
+                                    }),
+                                )
                                 .on_key_down(cx.listener(Self::on_face_name_key)),
                         )
                         .children(choices),
                 )
+            .children(unknown.then(|| {
+                div().text_xs().text_color(rgb(MUTED)).child("Les visages regroupés avec lui prennent le même prénom.")
+            }))
             .children(named.map(|name| {
-                refusal("not-them", format!("Ce n'est pas {name}"))
+                button("not-them", format!("✕ Ce n'est pas {name}"), Look::Danger).flex_none()
                     .on_click(cx.listener(|this, _, window, cx| this.detach_named_face(window, cx)))
             }))
             .children(matches!(self.viewer.naming, Some(Naming::Known(_))).then(|| {
-                refusal("no-face", "Supprimer ce cadre".to_string())
+                button("no-face", "✕ Supprimer ce cadre", Look::Danger).flex_none()
                     .on_click(cx.listener(|this, _, window, cx| this.discard_named_face(window, cx)))
             }))
         });
@@ -905,7 +867,7 @@ impl Gallery {
             .child(icon_button("previous", "chevron-left", "Photo précédente (flèche gauche)").on_click(cx.listener(|this, _, window, cx| this.step(-1, window, cx))))
             .child(icon_button("next", "chevron-right", "Photo suivante (flèche droite)").on_click(cx.listener(|this, _, window, cx| this.step(1, window, cx))))
             .child(div().px_2().min_w_0().overflow_hidden().whitespace_nowrap().child(title))
-            .child(div().text_color(rgb(0x909090)).child(counter))
+            .child(div().text_color(rgb(MUTED)).child(counter))
             .child(div().flex_1())
             .child(icon_button("zoom-out", "zoom-out", "Dézoomer (touche -)").on_click(cx.listener(|this, _, window, cx| {
                 this.zoom(0.8, (0.0, 0.0), window, cx);
@@ -989,7 +951,7 @@ impl Gallery {
             .child(
                 icon_button("favourite", "star", "Favori (F)")
                     .when(self.viewer.current().is_some_and(|id| self.favourites.contains(&id)), |button| {
-                        button.bg(rgb(super::icons::ACTIVE))
+                        button.bg(rgb(ACTIVE))
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_favourite(this.viewer.current().into_iter().collect(), cx)
@@ -1027,7 +989,7 @@ impl Gallery {
                     icon_button("slide-pause", if playing { "pause" } else { "play" }, "Pause ou reprise (Espace)")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_slideshow(cx))),
                 )
-                .child(div().px_2().text_color(rgb(0x909090)).child(match position {
+                .child(div().px_2().text_color(rgb(MUTED)).child(match position {
                     Some(position) => format!("{} / {}", position + 1, self.ids.len()),
                     None => String::new(),
                 }))

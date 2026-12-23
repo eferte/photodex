@@ -1,7 +1,7 @@
 //! Détection (YuNet) et empreinte (SFace) des visages, via ONNX Runtime, en local.
 
 use super::imaging::{decode_turned, fit_within, working_of};
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::faces::{overlap, same_spot};
 use crate::domain::ports::{Analyzer, FaceReader};
 use crate::domain::{Face, Finding, Media, MediaKind, Picture};
@@ -159,15 +159,8 @@ impl FaceAnalyzer {
     }
 
     fn embed(session: &mut Session, crop: &RgbImage) -> Result<Vec<f32>> {
-        let plane = (CROP_SIZE * CROP_SIZE) as usize;
-        let mut input = vec![0f32; 3 * plane];
-        for (x, y, pixel) in crop.enumerate_pixels() {
-            let i = (y * CROP_SIZE + x) as usize;
-            // SFace attend du RGB, valeurs 0-255.
-            for c in 0..3 {
-                input[c * plane + i] = pixel[c] as f32;
-            }
-        }
+        // SFace attend du RGB, valeurs 0-255.
+        let input = onnx::planes(crop.pixels().map(|pixel| pixel.0), onnx::RGB, |v, _| v as f32);
         let name = session.inputs()[0].name().to_string();
         let shape = [1usize, 3, CROP_SIZE as usize, CROP_SIZE as usize];
         let tensor = Tensor::from_array((shape, input)).map_err(|e| anyhow!("{e}"))?;

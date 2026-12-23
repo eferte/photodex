@@ -43,6 +43,38 @@ pub fn open_session(path: &Path, threads: Threads) -> Result<Session> {
         .with_context(|| format!("chargement de {}", path.display()))
 }
 
+/// Points d'une image rangés en trois plans, comme les modèles les lisent : les
+/// couleurs dans l'ordre `order`, chacune passée par `scale(valeur, plan)`.
+pub fn planes<T: Copy + Default, const N: usize>(
+    pixels: impl ExactSizeIterator<Item = [u8; N]>,
+    order: [usize; 3],
+    scale: impl Fn(u8, usize) -> T,
+) -> Vec<T> {
+    let plane = pixels.len();
+    let mut out = vec![T::default(); 3 * plane];
+    for (i, pixel) in pixels.enumerate() {
+        for (c, &source) in order.iter().enumerate() {
+            out[c * plane + i] = scale(pixel[source], c);
+        }
+    }
+    out
+}
+
+pub const RGB: [usize; 3] = [0, 1, 2];
+pub const BGR: [usize; 3] = [2, 1, 0];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_becomes_three_planes_in_the_order_asked() {
+        let pixels = [[1, 2, 3, 255], [4, 5, 6, 0]];
+        assert_eq!(planes(pixels.into_iter(), RGB, |v, _| v), [1, 4, 2, 5, 3, 6]);
+        assert_eq!(planes(pixels.into_iter(), BGR, |v, plane| v as usize * 10 + plane), [30, 60, 21, 51, 12, 42]);
+    }
+}
+
 #[cfg(test)]
 mod smoke {
     use super::*;

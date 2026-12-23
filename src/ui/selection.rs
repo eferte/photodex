@@ -1,87 +1,14 @@
 //! Sélection de photos dans la grille, et mise à la corbeille du système.
 
+use super::palette::{ACTIVE, BAR, CARD, FOCUS, HOVER};
 use super::Gallery;
-use super::icons::{FOCUS, icon, icon_button};
-use super::settings::action;
+use super::icons::{icon, icon_button};
+use super::question::Confirm;
+use super::words;
 use crate::domain::MediaId;
 use gpui::{Context, Modifiers, Window, div, prelude::*, px, rgb, rgba};
 
-/// Question posée avant un geste qui ferait perdre quelque chose.
-#[derive(Clone, Copy)]
-pub(super) enum Confirm {
-    /// Quitter la photo retouchée pour une autre (`None` : fermer la visionneuse).
-    LeaveEdits(Option<MediaId>),
-    DeleteAlbum(crate::domain::AlbumId),
-}
-
 impl Gallery {
-    /// Pose la question `confirm` ; Entrée l'accepte, Échap l'annule.
-    pub(super) fn ask(&mut self, confirm: Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        // Le focus quitte le bouton cliqué : Entrée doit répondre, pas le rejouer.
-        match self.viewer.current() {
-            Some(_) => self.viewer.focus_root(window, cx),
-            None => self.grid.focus.focus(window, cx),
-        }
-        self.confirm = Some(confirm);
-        cx.notify();
-    }
-
-    fn answered(&mut self, cx: &mut Context<Self>) {
-        match self.confirm.take() {
-            Some(Confirm::LeaveEdits(next)) => self.show(next, cx),
-            Some(Confirm::DeleteAlbum(album)) => self.delete_album(album, cx),
-            None => {}
-        }
-        cx.notify();
-    }
-
-    /// La carte de la question en cours, autre que la corbeille.
-    fn render_question(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let (title, detail, yes) = match self.confirm? {
-            Confirm::LeaveEdits(_) => (
-                "Abandonner les retouches de cette photo ?".to_string(),
-                "Elles ne sont pas enregistrées. « Enregistrer une copie » les garde dans un nouveau fichier, à côté de l'original.",
-                "Abandonner (Entrée)",
-            ),
-            Confirm::DeleteAlbum(album) => (
-                match self.albums.list.iter().find(|other| other.id == album) {
-                    Some(album) => format!("Supprimer l'album « {} » ?", album.name),
-                    None => "Supprimer cet album ?".to_string(),
-                },
-                "Le classement de ses photos est perdu. Les photos, elles, restent dans la bibliothèque.",
-                "Supprimer l'album (Entrée)",
-            ),
-        };
-        let cancel = action("question-cancel", "Annuler (Échap)").on_click(cx.listener(|this, _, _, cx| {
-            this.confirm = None;
-            cx.notify();
-        }));
-        let keep = matches!(self.confirm, Some(Confirm::LeaveEdits(_))).then(|| {
-            action("question-keep", "Enregistrer une copie (S)").on_click(cx.listener(|this, _, _, cx| {
-                this.confirm = None;
-                this.save_copy(cx);
-            }))
-        });
-        let accept = action("question-yes", yes).bg(rgb(0x8f2f2f)).on_click(cx.listener(|this, _, _, cx| this.answered(cx)));
-        Some(
-            div()
-                .id("question")
-                .occlude()
-                .w(px(460.0))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(0x262626))
-                .border_1()
-                .border_color(rgb(0x4a4a4a))
-                .child(div().text_base().child(title))
-                .child(div().text_color(rgb(0x909090)).child(detail))
-                .child(div().flex().flex_wrap().justify_end().gap_2().child(cancel).children(keep).child(accept)),
-        )
-    }
-
     /// Clic sur une vignette : Cmd coche ou décoche, Maj coche une plage. Le
     /// clic simple ouvre la photo ; dès qu'une photo est cochée, il coche ou
     /// décoche, pour en choisir plusieurs sans rien ouvrir.
@@ -129,8 +56,8 @@ impl Gallery {
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .when(active, |button| button.bg(rgb(super::icons::ACTIVE)))
-                .hover(|style| style.bg(rgb(0x4a4a4a)))
+                .when(active, |button| button.bg(rgb(ACTIVE)))
+                .hover(|style| style.bg(rgb(HOVER)))
                 .child(icon(icon_name))
         };
         div()
@@ -148,7 +75,7 @@ impl Gallery {
                     .gap_1()
                     .p_1()
                     .rounded_md()
-                    .bg(gpui::rgba(0x000000d0))
+                    .bg(gpui::rgba(BAR))
                     .child(button("cell-pick", "check", self.picks.picked.contains(&id)).on_click(cx.listener(
                         move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -211,54 +138,15 @@ impl Gallery {
 
     pub(super) fn ask_trash_of(&mut self, ids: Vec<MediaId>, window: &mut Window, cx: &mut Context<Self>) {
         if !ids.is_empty() {
-            // Le focus quitte le bouton cliqué : Entrée doit confirmer, pas le rejouer.
-            match self.viewer.current() {
-                Some(_) => self.viewer.focus_root(window, cx),
-                None => self.grid.focus.focus(window, cx),
-            }
-            self.picks.confirm_trash = Some(ids);
+            self.ask(Confirm::Trash(ids), window, cx);
             self.notice = None;
             cx.notify();
         }
     }
 
-    /// Touche reçue pendant la demande de confirmation. Vrai si elle est traitée.
-    pub(super) fn confirm_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if self.confirm.is_some() {
-            match key {
-                "enter" => self.answered(cx),
-                "s" if matches!(self.confirm, Some(Confirm::LeaveEdits(_))) => {
-                    self.confirm = None;
-                    self.save_copy(cx);
-                }
-                "escape" => {
-                    self.confirm = None;
-                    cx.notify();
-                }
-                _ => {}
-            }
-            cx.stop_propagation();
-            return true;
-        }
-        if self.picks.confirm_trash.is_none() {
-            return false;
-        }
-        match key {
-            "enter" => self.trash_confirmed(cx),
-            "escape" => {
-                self.picks.confirm_trash = None;
-                cx.notify();
-            }
-            _ => {}
-        }
-        cx.stop_propagation();
-        true
-    }
-
-    /// Met à la corbeille du système les photos de la demande en cours.
-    fn trash_confirmed(&mut self, cx: &mut Context<Self>) {
-        let Some(ids) = self.picks.confirm_trash.take() else { return };
-        self.notice = Some(format!("Mise à la corbeille de {}…", photos(ids.len())));
+    /// Met à la corbeille du système les photos `ids`.
+    pub(super) fn trash(&mut self, ids: Vec<MediaId>, cx: &mut Context<Self>) {
+        self.tell(format!("Mise à la corbeille de {}…", words::count(ids.len(), "photo")));
         cx.notify();
         let library = self.library.clone();
         Self::background(cx, move || library.trash_media(&ids), move |this, (gone, failure), cx| {
@@ -271,10 +159,11 @@ impl Gallery {
             }
             this.picks.picked.retain(|id| !gone.contains(id));
             this.picks.anchor = None;
-            this.notice = match failure {
-                Some(err) => Some(format!("{} à la corbeille. Échec pour le reste : {err:#}", photos(gone.len()))),
-                None => Some(format!("{} à la corbeille, d'où vous pouvez encore les récupérer.", photos(gone.len()))),
-            };
+            let gone = words::count(gone.len(), "photo");
+            this.tell(match failure {
+                Some(err) => format!("{gone} à la corbeille. Échec pour le reste : {}", words::said(&err)),
+                None => format!("{gone} à la corbeille, d'où vous pouvez encore les récupérer."),
+            });
             this.reload(cx);
             cx.notify();
         });
@@ -307,8 +196,8 @@ impl Gallery {
                 .gap_1()
                 .px_2()
                 .rounded_md()
-                .bg(rgb(0x262626))
-                .child(format!("{} cochée{} · un clic coche les autres", self.picks.picked.len(), if self.picks.picked.len() > 1 { "s" } else { "" }))
+                .bg(rgb(CARD))
+                .child(format!("{} · un clic coche les autres", words::count(self.picks.picked.len(), "cochée")))
                 .child(
                     icon_button("trash-picked", "trash-2", "Mettre les photos cochées à la corbeille (Suppr)")
                         .on_click(cx.listener(|this, _, window, cx| this.ask_trash(window, cx))),
@@ -333,7 +222,7 @@ impl Gallery {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(rgb(0x262626))
+                .bg(rgb(CARD))
                 .child(div().flex_1().min_w_0().child(notice))
                 .child(icon_button("notice-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
                     this.notice = None;
@@ -344,7 +233,7 @@ impl Gallery {
 
     /// Signale à l'écran qu'une action a échoué ; le détail va aussi au journal.
     pub(super) fn report(&mut self, what: &str, err: &anyhow::Error) {
-        self.tell(format!("{what} a échoué. {}", super::words::said(err)));
+        self.tell(format!("{what} a échoué. {}", words::said(err)));
     }
 
     /// Message à lire, dans la visionneuse aussi quand elle est ouverte.
@@ -369,7 +258,7 @@ impl Gallery {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(rgba(0x000000d0))
+                    .bg(rgba(BAR))
                     .child(div().min_w_0().child(message))
                     .child(icon_button("message-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
                         this.viewer.message = None;
@@ -378,62 +267,4 @@ impl Gallery {
             ),
         )
     }
-
-    /// Demande de confirmation, par-dessus tout le reste.
-    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let backdrop = |card: gpui::Stateful<gpui::Div>| {
-            div()
-                .id("confirm-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x000000a0))
-                .child(card)
-        };
-        if let Some(question) = self.render_question(cx) {
-            return Some(backdrop(question));
-        }
-        let count = self.picks.confirm_trash.as_ref()?.len();
-        let card = div()
-            .id("confirm-trash")
-            .occlude()
-            .w(px(420.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .bg(rgb(0x262626))
-            .border_1()
-            .border_color(rgb(0x4a4a4a))
-            .child(div().text_base().child(format!("Mettre {} à la corbeille ?", photos(count))))
-            .child(div().text_color(rgb(0x909090)).child(
-                "Les fichiers quittent leur dossier pour la corbeille de l'ordinateur. Ils restent récupérables \
-                 tant que la corbeille n'est pas vidée.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(action("trash-cancel", "Annuler (Échap)").on_click(cx.listener(|this, _, _, cx| {
-                        this.picks.confirm_trash = None;
-                        cx.notify();
-                    })))
-                    .child(
-                        action("trash-confirm", "Mettre à la corbeille (Entrée)")
-                            .bg(rgb(0x8f2f2f))
-                            .on_click(cx.listener(|this, _, _, cx| this.trash_confirmed(cx))),
-                    ),
-            );
-        Some(backdrop(card))
-    }
-}
-
-/// « 1 photo », « 3 photos ».
-fn photos(count: usize) -> String {
-    format!("{count} photo{}", if count > 1 { "s" } else { "" })
 }

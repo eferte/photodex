@@ -1,9 +1,10 @@
 //! Ce que partagent les écrans de visages : la tuile à cocher, et la photo
 //! autour du visage survolé.
 
+use crate::ui::palette::{BACKGROUND, CONTROL, FACE, FOCUS, MUTED, VEIL};
+use crate::ui::button::{button, Look};
 use crate::domain::{FaceId, MediaId};
 use crate::ui::Gallery;
-use crate::ui::icons::FOCUS;
 use crate::ui::viewer::to_render_image;
 use gpui::{Context, Div, ObjectFit, RenderImage, Rgba, Stateful, div, img, prelude::*, px, rgb, rgba};
 use std::sync::Arc;
@@ -19,25 +20,6 @@ pub(in crate::ui) struct Closer {
     wider: Option<(FaceId, Arc<RenderImage>, [f32; 4])>,
     /// Vrai pendant la lecture d'une vue élargie : une seule à la fois.
     reading: bool,
-}
-
-/// Une ligne d'une liste de prénoms, avec sa ressemblance si elle est connue.
-pub(in crate::ui) fn name_option(index: usize, label: String, score: Option<f32>, active: bool) -> Stateful<Div> {
-    div()
-        .id(("name-choice", index))
-        .flex()
-        .justify_between()
-        .items_center()
-        .gap_3()
-        .px_2()
-        .py_1()
-        .cursor_pointer()
-        .when(active, |row| row.bg(rgb(0x2f4f7f)))
-        .hover(|style| style.bg(rgb(0x3a3a3a)))
-        .role(gpui::Role::ListBoxOption)
-        .aria_label(label.clone())
-        .child(label)
-        .children(score.map(|score| div().text_xs().text_color(rgb(0x909090)).child(format!("{:.0} %", score.max(0.0) * 100.0))))
 }
 
 impl Gallery {
@@ -115,8 +97,8 @@ impl Gallery {
             .rounded_md()
             .overflow_hidden()
             .border_4()
-            .border_color(mark.map_or(rgb(0x2a2a2a), |(_, color)| color))
-            .bg(rgb(0x2a2a2a))
+            .border_color(mark.map_or(rgb(CONTROL), |(_, color)| color))
+            .bg(rgb(CONTROL))
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.border_color(rgb(FOCUS)))
@@ -128,23 +110,23 @@ impl Gallery {
             None => tile,
         };
         tile.children(mark.map(|(sign, _)| {
-            div().absolute().inset_0().flex().items_center().justify_center().bg(rgba(0x000000a0)).text_xl().child(sign)
+            div().absolute().inset_0().flex().items_center().justify_center().bg(rgba(VEIL)).text_xl().child(sign)
         }))
     }
 
     /// La photo autour du visage survolé, son cadre tracé.
     pub(super) fn render_closer(&self) -> Div {
         let closer = &self.people.closer;
-        let view = div().relative().flex_none().size(px(WIDER)).rounded_md().overflow_hidden().bg(rgb(0x2a2a2a));
+        let view = div().relative().flex_none().size(px(WIDER)).rounded_md().overflow_hidden().bg(rgb(CONTROL));
         let Some((face, _)) = closer.hovered else {
             let hint = "Survolez un visage : la photo autour s'affiche ici.";
-            return view.flex().items_center().justify_center().p_4().text_color(rgb(0x909090)).child(hint);
+            return view.flex().items_center().justify_center().p_4().text_color(rgb(MUTED)).child(hint);
         };
         if let Some((_, image, [x, y, w, h])) = closer.wider.as_ref().filter(|(shown, ..)| *shown == face) {
             let frame = div().absolute().left(px(x * WIDER)).top(px(y * WIDER)).w(px(w * WIDER)).h(px(h * WIDER));
             return view
                 .child(img(image.clone()).size_full())
-                .child(frame.border_2().rounded_md().border_color(rgb(0xfacc15)));
+                .child(frame.border_2().rounded_md().border_color(rgb(FACE)));
         }
         // Le portrait seul, le temps de lire la photo.
         view.children(self.people.portraits.get(face).map(|portrait| img(portrait.clone()).size_full().object_fit(ObjectFit::Cover)))
@@ -153,7 +135,7 @@ impl Gallery {
     /// Un écran de visages, par-dessus la grille : ce qu'il dit, ses boutons,
     /// les tuiles, et le panneau de droite.
     pub(super) fn face_screen(&self, id: &'static str, said: String, buttons: Vec<Stateful<Div>>, tiles: Vec<impl IntoElement>, side: impl IntoElement, cx: &mut Context<Self>) -> Stateful<Div> {
-        let close = crate::ui::editor::chip(("faces-close", 0), "Fermer", false).on_click(cx.listener(|this, _, _, cx| this.close_face_screen(cx)));
+        let close = button("faces-close", "Fermer", Look::Plain).on_click(cx.listener(|this, _, _, cx| this.uncover_grid(cx)));
         div()
             .id(id)
             .absolute()
@@ -162,7 +144,7 @@ impl Gallery {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(0x1a1a1a))
+            .bg(rgb(BACKGROUND))
             .child(
                 div()
                     .flex()

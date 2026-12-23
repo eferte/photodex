@@ -2,10 +2,10 @@
 //! douteux d'abord ; on coche ceux qui montrent quelqu'un d'autre, on valide,
 //! les autres sont confirmés.
 
+use crate::ui::button::{button, Look};
 use crate::domain::{FaceId, MediaId, PersonId};
 use crate::ui::Gallery;
 use crate::ui::icons::busy_overlay;
-use crate::ui::scope::tag;
 use crate::ui::thumbs::Source;
 use crate::ui::words;
 use gpui::{Context, Window, prelude::*, rgb};
@@ -43,7 +43,7 @@ impl Gallery {
             match found {
                 Ok((waiting, _)) if waiting.is_empty() => this.tell(format!("Tous les visages de {name} sont déjà confirmés.")),
                 Ok((waiting, confirmed)) if this.people.selected == Some(person) => {
-                    this.close_face_screen(cx);
+                    this.uncover_grid(cx);
                     this.people.check = Some(FaceCheck { person, name, waiting, confirmed, wrong: HashSet::new(), saving: false });
                 }
                 Ok(_) => {}
@@ -82,7 +82,7 @@ impl Gallery {
                     check.wrong.clear();
                     if waiting.is_empty() {
                         let name = check.name.clone();
-                        this.close_face_screen(cx);
+                        this.uncover_grid(cx);
                         this.tell(format!("Tous les visages de {name} sont vérifiés."));
                     }
                 }
@@ -126,7 +126,7 @@ impl Gallery {
             marked => format!("Retirer {} et confirmer les autres", words::count(marked, "visage coché")),
         };
         let validate =
-            tag(("check-validate", 0), validate, true).on_click(cx.listener(|this, _, _, cx| this.validate_checked_faces(cx)));
+            button("check-validate", validate, Look::Main).on_click(cx.listener(|this, _, _, cx| this.validate_checked_faces(cx)));
         Some(
             self.face_screen("face-check", said, vec![validate], tiles, self.render_closer(), cx)
                 .children(check.saving.then(|| busy_overlay("Enregistrement…", None))),

@@ -1,9 +1,11 @@
 //! Fenêtre de choix du modèle d'une fonction à la demande : elle retient le
 //! choix, suit le téléchargement et lance la fonction dès que le modèle est là.
 
+use super::palette::{ACCENT, CARD, EDGE, ERROR, LINE, MUTED, SOFT, VEIL};
+use super::button::{button, Look};
 use super::Gallery;
 use super::parallax::{DEPTH, ERASE, UPSCALE};
-use super::settings::{action, megabytes, progress_bar, seconds};
+use super::settings::{megabytes, progress_bar, seconds};
 use crate::domain::ports::{ModelPack, ModelState};
 use gpui::{Context, div, prelude::*, px, rgb, rgba};
 
@@ -65,8 +67,7 @@ impl Gallery {
     fn render_choice(&self, pack: &ModelPack, awaited: bool, cx: &mut Context<Self>) -> gpui::Div {
         let id = pack.id;
         let pick = |label: &'static str, cx: &mut Context<Self>| {
-            action(("pick", pack.size as usize), label)
-                .bg(rgb(0x2f4f7f))
+            button(("pick", pack.size as usize), label, Look::Main)
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_model(id, cx)))
         };
         let state = match &pack.state {
@@ -84,7 +85,7 @@ impl Gallery {
                 .items_end()
                 .gap_1()
                 .child(pick("Réessayer", cx))
-                .child(div().text_xs().text_color(rgb(0xe07a7a)).child(reason.clone())),
+                .child(div().text_xs().text_color(rgb(ERROR)).child(reason.clone())),
         };
         let duration = match self.library.machine() {
             Some(machine) => {
@@ -107,17 +108,17 @@ impl Gallery {
             .p_3()
             .rounded_md()
             .border_1()
-            .border_color(if awaited { rgb(0x4a8fe0) } else { rgb(0x3a3a3a) })
+            .border_color(if awaited { rgb(ACCENT) } else { rgb(LINE) })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(pack.title)
-                    .child(div().text_color(rgb(0xc0c0c0)).child(format!(
+                    .child(div().text_color(rgb(SOFT)).child(format!(
                         "{} · {duration}{installed}",
                         megabytes(pack.size)
                     )))
-                    .child(div().text_xs().text_color(rgb(0x909090)).child(pack.purpose))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(pack.purpose))
                     .children(addresses),
             )
             .child(state)
@@ -143,7 +144,7 @@ impl Gallery {
                 .items_center()
                 .justify_center()
                 .p_6()
-                .bg(rgba(0x000000b0))
+                .bg(rgba(VEIL))
                 .child(super::scroll::scrolled(
                     div()
                         .id("chooser-card")
@@ -154,26 +155,26 @@ impl Gallery {
                         .gap_3()
                         .p_4()
                         .rounded_lg()
-                        .bg(rgb(0x202020))
+                        .bg(rgb(CARD))
                         .border_1()
-                        .border_color(rgb(0x4a4a4a))
+                        .border_color(rgb(EDGE))
                         .child(div().text_base().child(match chooser.feature {
                             UPSCALE => "Quel agrandissement ?",
                             _ => "Cette fonction a besoin d'un modèle d'IA",
                         }))
-                        .child(div().text_color(rgb(0x909090)).child(
+                        .child(div().text_color(rgb(MUTED)).child(
                             "Il est téléchargé une fois, vérifié, puis tout se calcule sur ce poste. \
                              Vous pourrez en changer ou le supprimer plus tard.",
                         ))
                         .children(choices)
-                        .children(chooser.note.clone().map(|note| div().text_color(rgb(0xe07a7a)).child(note)))
+                        .children(chooser.note.clone().map(|note| div().text_color(rgb(ERROR)).child(note)))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().text_color(rgb(0x909090)).children(waiting))
-                                .child(action("chooser-close", "Fermer").on_click(cx.listener(
+                                .child(div().flex_1().text_color(rgb(MUTED)).children(waiting))
+                                .child(button("chooser-close", "Fermer", Look::Plain).on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.close_chooser(cx);
                                     },

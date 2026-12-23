@@ -4,6 +4,7 @@
 //! Les touches de commande passent par `on_key`. Le texte tapé arrive du
 //! système par `Typing`, déjà composé : « ¨ » puis « i » donnent « ï ».
 
+use super::palette::{ACCENT, LINE, TEXT};
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Hsla, InputHandler, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, ShapedLine, Stateful, TextRun, UTF16Selection, WeakEntity, Window, canvas, div,
@@ -404,7 +405,7 @@ impl TextInput {
                 div().child(self.text.clone())
             })
             .children(focused.then(|| {
-                div().absolute().top(px(4.0)).bottom(px(4.0)).left(px(x(caret.cursor))).w(px(1.5)).bg(rgb(0xe0e0e0))
+                div().absolute().top(px(4.0)).bottom(px(4.0)).left(px(x(caret.cursor))).w(px(1.5)).bg(rgb(TEXT))
             }));
 
         // Position dans le texte du point d'abscisse `at` de la fenêtre.
@@ -432,7 +433,7 @@ impl TextInput {
             .rounded_md()
             .bg(rgb(0x101010))
             .border_1()
-            .border_color(if focused { rgb(0x4a8fe0) } else { rgb(0x3a3a3a) })
+            .border_color(if focused { rgb(ACCENT) } else { rgb(LINE) })
             .cursor_text()
             .child(canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().size_full())
             .child(typing.listen(&self.focus))

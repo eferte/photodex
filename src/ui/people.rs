@@ -1,11 +1,13 @@
 //! Bandeau des personnes : filtrer la grille sur quelqu'un et lui donner un nom.
 
+use super::palette::{ACTIVE, CONTROL, DANGER, FOCUS, HOVER, MUTED, SOFT, TEXT};
+use super::button::{button, Look, toggle};
 use super::Gallery;
-use super::icons::{FOCUS, reachable};
+use super::icons::reachable;
 use super::scope::Scope;
 use super::text_input::{KeyOutcome, Typing, typing};
 use super::thumbs::Source;
-use crate::app::Reviewed;
+use crate::app::{Library, Reviewed};
 use crate::domain::PersonId;
 use gpui::{
     Context, KeyDownEvent, MouseButton, ObjectFit, Window, div, img, prelude::*, px, rgb, rgba,
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 
 pub(super) mod check;
 pub(super) mod closer;
+pub(super) mod names;
 pub(super) mod unnamed;
 
 const PORTRAIT: f32 = 56.0;
@@ -55,6 +58,11 @@ impl Gallery {
         waiting
     }
 
+    /// La suite d'un geste, à dire à la fin de son message ; vide si aucun réexamen n'attend.
+    fn following_said(&mut self) -> String {
+        if self.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() }
+    }
+
     /// Après le nommage ou le retrait d'un visage : annonce le réexamen s'il y en a un.
     pub(super) fn face_corrected(&mut self) {
         // Même sans réexamen, les inconnus qui ressemblent à la personne nommée restent à lui rattacher.
@@ -63,6 +71,23 @@ impl Gallery {
         if self.reviews_awaited() {
             self.tell(format!("Correction notée. {FOLLOWING}"));
         }
+    }
+
+    /// Fait `work` en arrière-plan, puis recharge les visages ; `what` nomme le geste s'il échoue.
+    pub(super) fn correct_faces(
+        &mut self,
+        what: &'static str,
+        work: impl FnOnce(&Library) -> anyhow::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let library = self.library.clone();
+        Self::background(cx, move || work(&library), move |this, done, cx| {
+            match done {
+                Ok(()) => this.face_corrected(),
+                Err(err) => this.report(what, &err),
+            }
+            this.faces_changed(cx);
+        });
     }
 
     /// Lance le réexamen une fois les corrections calmées, et annonce ceux qui sont finis.
@@ -104,7 +129,7 @@ impl Gallery {
             self.scope = Scope::All;
             self.search.results = None;
         }
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         self.people.selected = selected;
         self.people.name.text = self
             .people
@@ -158,25 +183,25 @@ impl Gallery {
         match self.catalog.refuse_lookalike(selected.id, other) {
             Err(err) => self.report("Le refus", &err),
             Ok(()) => {
-                let following = if self.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
-                self.notice = Some(format!("C'est noté : {said}.{following} Pour revenir en arrière : {undo}."));
+                let following = self.following_said();
+                self.tell(format!("C'est noté : {said}.{following} Pour revenir en arrière : {undo}."));
             }
         }
         self.find_lookalikes();
         cx.notify();
     }
 
-    /// Met la personne à la corbeille, ou l'en ressort si on regarde la corbeille.
+    /// Écarte la personne, ou la propose de nouveau si on regarde les personnes écartées.
     pub(super) fn trash_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
         if let Err(err) = self.catalog.trash_person(id, !self.people.trash_view) {
             self.report("La mise à l'écart de la personne", &err);
         } else if !self.people.trash_view {
-            self.notice = Some(
-                "Cette personne n'est plus proposée ; ses photos ne sont pas touchées. Pour la retrouver : « Corbeille » à droite des personnes, puis ↩ sur son portrait.".into(),
+            self.tell(
+                "Cette personne n'est plus proposée ; ses photos ne sont pas touchées. Pour la retrouver : « Personnes écartées » à droite du bandeau, puis ↩ sur son portrait.".into(),
             );
         }
         if self.people.selected == Some(id) {
-            self.close_face_screen(cx);
+            self.uncover_grid(cx);
             self.people.selected = None;
         }
         self.find_lookalikes();
@@ -195,15 +220,15 @@ impl Gallery {
         })
     }
 
-    /// « Cette personne n'est pas sur cette photo » : la photo quitte ses résultats.
+    /// « Ce n'est pas cette personne » : la photo quitte ses résultats.
     pub(super) fn not_on_photo(&mut self, media: crate::domain::MediaId, cx: &mut Context<Self>) {
         let Some((person, name)) = self.filtered_person().map(|person| (person.id, person.name.clone())) else { return };
         match self.catalog.detach_person(media, person) {
             Err(err) => self.report("Le retrait", &err),
             Ok(()) => {
                 let name = name.unwrap_or_else(|| "cette personne".to_string());
-                let following = if self.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
-                self.notice = Some(format!(
+                let following = self.following_said();
+                self.tell(format!(
                     "Photo retirée de {name} ; le fichier n'est pas touché.{following} Pour revenir en arrière : ouvrez la photo, cliquez sur le visage et redonnez-lui son nom."
                 ));
             }
@@ -233,9 +258,9 @@ impl Gallery {
                 Err(err) => this.report("La correction", &err),
                 Ok(count) => {
                     this.face_corrected();
-                    let following = if this.reviews_awaited() { format!(" {FOLLOWING}") } else { String::new() };
+                    let following = this.following_said();
                     let given = if count > 1 { "rendus" } else { "rendu" };
-                    this.notice = Some(format!("{} {given} à {said}.{following}", super::words::count(count, "visage")));
+                    this.tell(format!("{} {given} à {said}.{following}", super::words::count(count, "visage")));
                 }
             }
             this.reload(cx);
@@ -246,14 +271,14 @@ impl Gallery {
     /// Rappel du geste, quand la grille est filtrée sur une personne.
     pub(super) fn render_filter_hint(&self) -> Option<impl IntoElement + use<>> {
         let name = self.filtered_person()?.name.clone().unwrap_or_else(|| "cette personne".into());
-        Some(div().px_2().pb_2().text_xs().text_color(rgb(0x909090)).child(format!(
-            "Une photo où {name} ne figure pas ? Touche R, ou clic droit puis « {name} n'est pas sur cette photo ». Si c'est quelqu'un d'autre : cochez les photos, clic droit, puis « Ce n'est pas {name}, c'est… »."
+        Some(div().px_2().pb_2().text_xs().text_color(rgb(MUTED)).child(format!(
+            "Une photo où {name} ne figure pas ? Touche R, ou clic droit puis « Ce n'est pas {name} ». Si c'est quelqu'un d'autre : cochez les photos, clic droit, puis « Ce n'est pas {name}, c'est… »."
         )))
     }
 
     /// Annule la dernière fusion et sélectionne la personne qui réapparaît.
     fn undo_merge(&mut self, cx: &mut Context<Self>) {
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         match self.catalog.undo_merge() {
             Ok(restored) => self.people.selected = restored.filter(|_| !self.people.trash_view),
             Err(err) => self.report("L'annulation", &err),
@@ -288,13 +313,13 @@ impl Gallery {
                 .rounded_md()
                 .overflow_hidden()
                 .border_2()
-                .border_color(rgb(0xe0e0e0))
+                .border_color(rgb(TEXT))
                 .child(img(image).size_full().object_fit(ObjectFit::Cover)),
         )
     }
 
     fn toggle_trash_view(&mut self, cx: &mut Context<Self>) {
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         self.people.trash_view = !self.people.trash_view;
         self.people.selected = None;
         self.people.lookalikes.clear();
@@ -323,7 +348,7 @@ impl Gallery {
     }
 
     fn commit_name(&mut self, cx: &mut Context<Self>) {
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         let Some(id) = self.people.selected else { return };
         match self.catalog.name_person(id, &self.people.name.text) {
             // Si le nom existait déjà, les deux personnes ont été fusionnées.
@@ -356,9 +381,9 @@ impl Gallery {
                     Some(image) => {
                         portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
                     }
-                    None => portrait.bg(rgb(0x2a2a2a)),
+                    None => portrait.bg(rgb(CONTROL)),
                 };
-                // Dans la corbeille, au survol : une flèche dans le coin du
+                // Parmi les personnes écartées, au survol : une flèche dans le coin du
                 // portrait, pour proposer de nouveau la personne.
                 let corner = (self.people.trash_view && self.people.hovered == Some(cover)).then(|| {
                     div()
@@ -372,7 +397,7 @@ impl Gallery {
                         .justify_center()
                         .rounded_full()
                         .border_2()
-                        .border_color(rgb(0xb0b0b0))
+                        .border_color(rgb(SOFT))
                         .bg(rgb(0x2f8f4f))
                         .hover(|style| style.bg(rgb(0x3fae62)))
                         .text_color(rgb(0xffffff))
@@ -397,10 +422,10 @@ impl Gallery {
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(self.people.selected == Some(id), |chip| chip.bg(rgb(0x2f4f7f)))
+                    .when(self.people.selected == Some(id), |chip| chip.bg(rgb(ACTIVE)))
                     .border_2()
                     .border_color(if cursor == Some(index) { rgb(FOCUS) } else { rgba(0x00000000) })
-                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.people.cursor = index;
                         this.toggle_person(id, window, cx);
@@ -422,7 +447,7 @@ impl Gallery {
                     ))
                     .aria_selected(self.people.selected == Some(id))
                     .child(portrait)
-                    // Hors corbeille, pas de bouton sur le portrait : on y écartait
+                    // Ailleurs, pas de bouton sur le portrait : on y écartait
                     // des personnes par erreur. Le geste est dans le menu du clic droit.
                     .children(corner)
                     .child(
@@ -436,31 +461,23 @@ impl Gallery {
                         div()
                             .text_xs()
                             // Plus clair sur le fond bleu de la personne choisie, pour rester lisible.
-                            .text_color(if self.people.selected == Some(id) { rgb(0xe0e0e0) } else { rgb(0x909090) })
+                            .text_color(if self.people.selected == Some(id) { rgb(TEXT) } else { rgb(MUTED) })
                             .child(person.face_count.to_string()),
                     )
             })
             .collect();
 
         let hint = if self.people.trash_view {
-            "Corbeille : ces personnes ne sont plus proposées. Survolez un portrait et cliquez ↩ (ou clic droit, ou touche Suppr) pour la proposer de nouveau."
+            "Personnes écartées : elles ne sont plus proposées. Survolez un portrait et cliquez ↩ (ou clic droit, ou touche Suppr) pour proposer de nouveau la personne."
         } else {
             "Personnes : clic ou Entrée pour voir ses photos, flèches pour passer à la suivante, tapez son nom pour la nommer. Clic droit sur un portrait pour les autres actions."
         };
         let trash_label =
-            if self.people.trash_view { "Retour aux personnes".to_string() } else { format!("Corbeille ({})", self.people.trashed) };
-        let trash = div()
-            .id("trash-view").flex_none()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
+            if self.people.trash_view { "Retour aux personnes".to_string() } else { format!("Personnes écartées ({})", self.people.trashed) };
+        let trash = toggle("trash-view", trash_label, self.people.trash_view)
+            .flex_none()
             .text_xs()
-            .when(self.people.trash_view, |button| button.bg(rgb(0x2f4f7f)))
-            .hover(|style| style.bg(rgb(0x3a3a3a)))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_trash_view(cx)))
-            .child(trash_label.clone());
-        let trash = reachable(trash, trash_label);
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_trash_view(cx)));
         Some(
             div()
                 .flex()
@@ -473,32 +490,19 @@ impl Gallery {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().min_w_0().truncate().text_xs().text_color(rgb(0x909090)).child(hint))
+                        .child(div().min_w_0().truncate().text_xs().text_color(rgb(MUTED)).child(hint))
                         .children((!self.people.trash_view).then(|| {
-                            let unnamed = div()
-                                .id("unnamed-open").flex_none()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
+                            button("unnamed-open", "Visages sans nom…", Look::Plain)
+                                .flex_none()
                                 .text_xs()
-                                .hover(|style| style.bg(rgb(0x3a3a3a)))
                                 .on_click(cx.listener(|this, _, window, cx| this.show_unnamed_faces(window, cx)))
-                                .child("Visages sans nom…");
-                            reachable(unnamed, "Visages sans nom…")
                         }))
                         .child(trash)
                         .children((self.people.undoable > 0).then(|| {
-                            let undo = div()
-                                .id("undo-merge").flex_none()
-                                .px_2()
-                                .rounded_md()
-                                .cursor_pointer()
+                            button("undo-merge", "Annuler la dernière fusion", Look::Plain)
+                                .flex_none()
                                 .text_xs()
-                                .hover(|style| style.bg(rgb(0x3a3a3a)))
                                 .on_click(cx.listener(|this, _, _, cx| this.undo_merge(cx)))
-                                .child("Annuler la dernière fusion");
-                            reachable(undo, "Annuler la dernière fusion")
                         })),
                 )
                 .child(
@@ -540,15 +544,15 @@ impl Gallery {
                 .child(
                     div()
                         .flex_1()
-                        .text_color(rgb(0x909090))
+                        .text_color(rgb(MUTED))
                         .child("Entrée pour valider. Un nom déjà utilisé fusionne les deux personnes."),
                 )
                 .children(self.people.selected.map(|id| {
-                    super::editor::chip(("person-check", 0), "Vérifier les visages…", false)
+                    button("person-check", "Vérifier les visages…", Look::Plain)
                         .on_click(cx.listener(move |this, _, window, cx| this.check_faces(id, window, cx)))
                 }))
                 .children(self.people.selected.map(|id| {
-                    super::editor::chip(("person-drop", 0), "Ne plus proposer cette personne", false)
+                    button("person-drop", "Ne plus proposer cette personne", Look::Plain)
                         .on_click(cx.listener(move |this, _, _, cx| this.trash_person(id, cx)))
                 })),
         )
@@ -571,7 +575,7 @@ impl Gallery {
                     Some(image) => {
                         portrait.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
                     }
-                    None => portrait.bg(rgb(0x2a2a2a)),
+                    None => portrait.bg(rgb(CONTROL)),
                 };
                 let photos = super::words::count(person.face_count, "photo");
                 let lookalike = div()
@@ -582,13 +586,13 @@ impl Gallery {
                     .p_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| this.merge_into_selected(id, cx)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.hover_portrait(cover, *hovered, cx);
                     }))
                     .child(portrait)
-                    .child(div().text_xs().text_color(rgb(0x909090)).child(photos.clone()));
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(photos.clone()));
                 let refuse = div()
                     .id(("lookalike-refuse", id as usize))
                     .size(px(22.0))
@@ -598,8 +602,8 @@ impl Gallery {
                     .rounded_full()
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xc0c0c0))
-                    .hover(|style| style.bg(rgb(0x8f2f2f)).text_color(rgb(0xffffff)))
+                    .text_color(rgb(SOFT))
+                    .hover(|style| style.bg(rgb(DANGER)).text_color(rgb(0xffffff)))
                     .on_click(cx.listener(move |this, _, _, cx| this.refuse_lookalike(id, cx)))
                     .child("✕");
                 div()

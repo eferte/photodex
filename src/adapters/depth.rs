@@ -1,6 +1,6 @@
 //! Profondeur d'une photo par le modèle Depth Anything V2 (ONNX, local).
 
-use super::onnx::{Threads, open_session};
+use super::onnx::{self, Threads, open_session};
 use crate::domain::Picture;
 use crate::domain::parallax::DepthMap;
 use crate::domain::ports::DepthEstimator;
@@ -50,13 +50,7 @@ impl DepthEstimator for DepthAnything {
             .context("dimensions incohérentes")?;
         let (w, h) = model_size(picture.width, picture.height);
         let resized = image::imageops::resize(&rgba, w, h, FilterType::CatmullRom);
-        let plane = (w * h) as usize;
-        let mut input = vec![0f32; 3 * plane];
-        for (i, pixel) in resized.pixels().enumerate() {
-            for c in 0..3 {
-                input[c * plane + i] = (pixel[c] as f32 / 255.0 - MEAN[c]) / STD[c];
-            }
-        }
+        let input = onnx::planes(resized.pixels().map(|pixel| pixel.0), onnx::RGB, |v, c| (v as f32 / 255.0 - MEAN[c]) / STD[c]);
         let tensor = Tensor::from_array(([1, 3, h as usize, w as usize], input))
             .map_err(|e| anyhow!("{e}"))?;
         let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -68,7 +62,7 @@ impl DepthEstimator for DepthAnything {
             session.run(ort::inputs!["pixel_values" => tensor]).map_err(|e| anyhow!("{e}"))?;
         let (_, raw) =
             outputs["predicted_depth"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-        ensure!(raw.len() == plane, "sortie inattendue du modèle de profondeur");
+        ensure!(raw.len() == (w * h) as usize, "sortie inattendue du modèle de profondeur");
         Ok(DepthMap::from_raw(w, h, raw).softened())
     }
 }

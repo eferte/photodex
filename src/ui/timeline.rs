@@ -1,7 +1,8 @@
 //! Frise chronologique à droite de la grille, et liste des événements à gauche.
 
+use super::palette::{ACTIVE, HOVER, MUTED, SOFT, VEIL};
 use super::Gallery;
-use super::icons::{ACTIVE, reachable};
+use super::icons::reachable;
 use super::scope::Scope;
 use super::text_input::{KeyOutcome, typing};
 use crate::domain::timeline::{self, Event};
@@ -80,7 +81,7 @@ impl Gallery {
             .left(px(40.0))
             .px_2()
             .rounded_md()
-            .bg(rgba(0x000000b0))
+            .bg(rgba(VEIL))
             .text_xs()
             .child(label)
     }
@@ -109,9 +110,9 @@ impl Gallery {
                 .px_1()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(rgb(0xb0b0b0))
+                .text_color(rgb(SOFT))
                 .when(current == Some(i), |button| button.bg(rgb(ACTIVE)).text_color(rgb(0xffffff)))
-                .hover(|style| style.bg(rgb(0x3a3a3a)))
+                .hover(|style| style.bg(rgb(HOVER)))
                 .child(month.label(false))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.grid.cursor = first;
@@ -148,7 +149,7 @@ impl Gallery {
         match self.timeline.name.on_key(event, cx) {
             KeyOutcome::Submitted => {
                 if let Err(err) = self.catalog.set_setting(&name_setting(key), self.timeline.name.text.trim()) {
-                    self.notice = Some(super::words::said(&err));
+                    self.tell(super::words::said(&err));
                 }
                 self.reload(cx);
                 self.grid.focus.focus(window, cx);
@@ -187,9 +188,9 @@ impl Gallery {
                     .rounded_md()
                     .cursor_pointer()
                     .when(shown == Some(key), |row| row.bg(rgb(ACTIVE)))
-                    .hover(|style| style.bg(rgb(0x3a3a3a)))
+                    .hover(|style| style.bg(rgb(HOVER)))
                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                    .child(div().text_color(rgb(0xb8b8b8)).child(event.ids.len().to_string()))
+                    .child(div().text_color(rgb(SOFT)).child(event.ids.len().to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_scope(Scope::Event(key), cx);
                         let name = this.timeline.event_names.get(&key).cloned().unwrap_or_default();
@@ -217,7 +218,7 @@ impl Gallery {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().text_color(rgb(0x909090)).child(match rows.len() {
+                .child(div().text_xs().text_color(rgb(MUTED)).child(match rows.len() {
                     0 => "Aucun événement : il faut au moins cinq photos prises dans la foulée.".to_string(),
                     n => super::words::count(n, "événement"),
                 }))

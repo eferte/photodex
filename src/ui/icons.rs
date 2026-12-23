@@ -2,6 +2,7 @@
 //! communs à toute l'interface : atteignables au clavier, avec anneau de
 //! focus, info-bulle et libellé pour les lecteurs d'écran.
 
+use super::palette::{ACCENT, CARD, EDGE, FOCUS, HOVER, LINE, TEXT};
 use gpui::{
     AnyView, AssetSource, Context, ElementId, Render, Role, SharedString, Stateful, Svg, Window,
     Animation, AnimationExt, div, prelude::*, px, rgb, rgba, svg,
@@ -79,13 +80,9 @@ impl AssetSource for Assets {
     }
 }
 
-/// Couleur de l'anneau qui montre l'élément atteint au clavier.
-pub const FOCUS: u32 = 0x6fb0ff;
-/// Fond d'un bouton actif (outil choisi, mode en cours).
-pub const ACTIVE: u32 = 0x2f4f7f;
 
 pub fn icon(name: &'static str) -> Svg {
-    svg().path(format!("icons/{name}.svg")).size(px(18.0)).flex_none().text_color(rgb(0xe0e0e0))
+    svg().path(format!("icons/{name}.svg")).size(px(18.0)).flex_none().text_color(rgb(TEXT))
 }
 
 /// Info-bulle : le nom d'un bouton sans texte.
@@ -99,9 +96,9 @@ impl Render for Tip {
             .rounded_md()
             .bg(rgb(0x101010))
             .border_1()
-            .border_color(rgb(0x4a4a4a))
+            .border_color(rgb(EDGE))
             .text_xs()
-            .text_color(rgb(0xe0e0e0))
+            .text_color(rgb(TEXT))
             .child(self.0.clone())
     }
 }
@@ -129,7 +126,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, label: &'static
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x3a3a3a)))
+        .hover(|style| style.bg(rgb(HOVER)))
         .tooltip(move |_, cx| -> AnyView { cx.new(|_| Tip(label.into())).into() })
         .child(icon(name));
     reachable(button, label)
@@ -137,7 +134,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, label: &'static
 
 /// Trait fin qui sépare deux groupes de boutons d'une barre horizontale.
 pub fn separator() -> gpui::Div {
-    div().w(px(1.0)).h(px(20.0)).mx_1().flex_none().bg(rgb(0x3a3a3a))
+    div().w(px(1.0)).h(px(20.0)).mx_1().flex_none().bg(rgb(LINE))
 }
 
 const LOADER_DOTS: usize = 3;
@@ -146,7 +143,7 @@ const LOADER_DOTS: usize = 3;
 /// quand `progress` (de 0 à 1) est connu.
 pub fn busy_card(label: impl Into<SharedString>, progress: Option<f32>) -> gpui::Div {
     let dots = (0..LOADER_DOTS).map(|i| {
-        div().size(px(10.0)).rounded_full().bg(rgb(0x4a8fe0)).with_animation(
+        div().size(px(10.0)).rounded_full().bg(rgb(ACCENT)).with_animation(
             ("loader-dot", i),
             Animation::new(Duration::from_millis(1100)).repeat(),
             move |dot, progress| {
@@ -157,8 +154,8 @@ pub fn busy_card(label: impl Into<SharedString>, progress: Option<f32>) -> gpui:
         )
     });
     let bar = progress.map(|progress| {
-        div().w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(0x3a3a3a)).child(
-            div().h_full().w(px(220.0 * progress.clamp(0.0, 1.0))).rounded_full().bg(rgb(0x4a8fe0)),
+        div().w(px(220.0)).h(px(6.0)).rounded_full().bg(rgb(LINE)).child(
+            div().h_full().w(px(220.0 * progress.clamp(0.0, 1.0))).rounded_full().bg(rgb(ACCENT)),
         )
     });
     div()
@@ -169,9 +166,9 @@ pub fn busy_card(label: impl Into<SharedString>, progress: Option<f32>) -> gpui:
         .px_6()
         .py_4()
         .rounded_lg()
-        .bg(rgb(0x262626))
+        .bg(rgb(CARD))
         .border_1()
-        .border_color(rgb(0x3a3a3a))
+        .border_color(rgb(LINE))
         .child(div().flex().gap_2().children(dots))
         .child(label.into())
         .children(bar)

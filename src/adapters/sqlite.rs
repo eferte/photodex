@@ -376,6 +376,30 @@ impl SqliteCatalog {
     }
 }
 
+/// Personne qui porte `name`, aux majuscules près, autre que `except` ; celle
+/// qui l'écrit exactement ainsi d'abord.
+fn namesake(conn: &Connection, name: &str, except: Option<PersonId>) -> rusqlite::Result<Option<PersonId>> {
+    let lower = name.to_lowercase();
+    let mut stmt = conn.prepare("SELECT id, name FROM persons WHERE name IS NOT NULL AND id IS NOT ?1 ORDER BY name = ?2 DESC, id")?;
+    let named = stmt.query_map(params![except, name], |r| Ok((r.get::<_, PersonId>(0)?, r.get::<_, String>(1)?)))?;
+    for person in named {
+        let (id, known) = person?;
+        if known.to_lowercase() == lower {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// La personne qui porte `name`, créée si besoin.
+fn person_called(conn: &Connection, name: &str) -> rusqlite::Result<PersonId> {
+    if let Some(known) = namesake(conn, name, None)? {
+        return Ok(known);
+    }
+    conn.execute("INSERT INTO persons(name) VALUES (?1)", [name])?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl Catalog for SqliteCatalog {
     fn roots(&self) -> Result<Vec<PathBuf>> {
         let mut stmt = self.conn.prepare("SELECT path FROM roots ORDER BY id")?;
@@ -665,16 +689,11 @@ impl Catalog for SqliteCatalog {
     }
 
     fn name_person(&mut self, id: PersonId, name: &str) -> Result<PersonId> {
-        use rusqlite::OptionalExtension;
         let name = name.trim();
         let tx = self.conn.transaction()?;
-        let namesake: Option<PersonId> = tx
-            .query_row("SELECT id FROM persons WHERE name = ?1 AND id != ?2", params![name, id], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let namesake = if name.is_empty() { None } else { namesake(&tx, name, Some(id))? };
         let kept = match namesake {
-            Some(other) if !name.is_empty() => {
+            Some(other) => {
                 absorb(&tx, id, other, true)?;
                 other
             }
@@ -782,9 +801,7 @@ impl Catalog for SqliteCatalog {
             // Visage mal rangé (ou sans groupe) : lui seul change de personne.
             other => {
                 let tx = self.conn.transaction()?;
-                tx.execute("INSERT OR IGNORE INTO persons(name) VALUES (?1)", [name])?;
-                let target: PersonId =
-                    tx.query_row("SELECT id FROM persons WHERE name = ?1", [name], |r| r.get(0))?;
+                let target = person_called(&tx, name)?;
                 tx.execute("UPDATE faces SET person_id = ?2 WHERE id = ?1", [face, target])?;
                 tx.execute("DELETE FROM face_rejections WHERE face_id = ?1 AND person_id = ?2", [face, target])?;
                 if let Some((left, _)) = other.filter(|(left, _)| *left != target) {
@@ -794,8 +811,8 @@ impl Catalog for SqliteCatalog {
             }
         }
         self.conn.execute("UPDATE faces SET confirmed = 1 WHERE id = ?1", [face])?;
-        // Nommer quelqu'un, c'est le vouloir : il sort de la corbeille.
-        self.conn.execute("UPDATE persons SET trashed = 0 WHERE name = ?1", [name])?;
+        // Nommer quelqu'un, c'est le vouloir : il n'est plus écarté.
+        self.conn.execute("UPDATE persons SET trashed = 0 WHERE id = (SELECT person_id FROM faces WHERE id = ?1)", [face])?;
         Ok(())
     }
 
@@ -894,9 +911,8 @@ impl Catalog for SqliteCatalog {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO persons(name) VALUES (?1)", [name])?;
-        tx.execute("UPDATE persons SET trashed = 0 WHERE name = ?1", [name])?;
-        let target: PersonId = tx.query_row("SELECT id FROM persons WHERE name = ?1", [name], |r| r.get(0))?;
+        let target = person_called(&tx, name)?;
+        tx.execute("UPDATE persons SET trashed = 0 WHERE id = ?1", [target])?;
         tx.execute("UPDATE faces SET person_id = ?2, confirmed = 1 WHERE id = ?1", [face, target])?;
         tx.execute("DELETE FROM face_rejections WHERE face_id = ?1 AND person_id = ?2", [face, target])?;
         Ok(tx.commit()?)
@@ -1292,6 +1308,26 @@ mod tests {
         catalog.name_face(face, "Paulette").unwrap();
         let people = catalog.people(false).unwrap();
         assert!(people.iter().any(|p| p.id == paulette && p.name.as_deref() == Some("Paulette")));
+    }
+
+    #[test]
+    fn a_name_typed_without_its_capitals_reaches_the_same_person() {
+        let (mut catalog, paulette, other) = catalog();
+        let named = |catalog: &SqliteCatalog| -> Vec<String> {
+            let mut names: Vec<String> = catalog.people(false).unwrap().into_iter().filter_map(|person| person.name).collect();
+            names.sort();
+            names
+        };
+        catalog.name_person(paulette, "Paulette").unwrap();
+        let zoe = catalog.name_person(other, "Zoé").unwrap();
+        let face = catalog.face_at(1, [0.01, 0.0, 0.1, 0.1]).unwrap().expect("visage sous le cadre");
+        catalog.give_face(face, " ZOÉ ").unwrap();
+        assert_eq!(catalog.person_faces(zoe).unwrap().iter().filter(|placed| placed.id == face).count(), 1);
+        catalog.name_face(face, "paulette").unwrap();
+        assert_eq!(catalog.person_faces(paulette).unwrap().iter().filter(|placed| placed.id == face).count(), 1);
+        assert_eq!(named(&catalog), ["Paulette", "Zoé"]);
+        assert_eq!(catalog.name_person(paulette, "PAULETTE").unwrap(), paulette);
+        assert_eq!(catalog.name_person(zoe, "paulette").unwrap(), paulette);
     }
 
     #[test]

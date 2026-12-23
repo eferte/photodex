@@ -10,8 +10,10 @@ pub(super) fn count(n: usize, noun: &str) -> String {
     format!("{n} {}", words.join(" "))
 }
 
-/// La touche qui, avec un clic, coche une photo de plus.
-pub(super) const PICK_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+/// La touche des raccourcis ; avec un clic, elle coche une photo de plus.
+pub(super) const COMMAND_KEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+pub(super) const REDO_KEYS: &str = if cfg!(target_os = "macos") { "Cmd+Maj+Z" } else { "Ctrl+Y" };
 
 /// L'erreur telle qu'on la dit à l'utilisateur : ce qui n'a pas marché, sans
 /// la chaîne des causes techniques, qui va au journal.

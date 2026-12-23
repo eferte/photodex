@@ -1,9 +1,10 @@
 //! Souvenirs d'une personne : ce qu'on tire de ses photos une fois qu'elle
 //! est reconnue. Le bandeau apparaît quand une personne est choisie.
 
+use super::palette::{BACKGROUND, CONTROL, MUTED, TEXT};
+use super::button::{button, Look, toggle};
 use super::Gallery;
-use super::editor::chip;
-use super::scope::{Scope, tag};
+use super::scope::Scope;
 use super::text_input::{KeyOutcome, TextInput, typing};
 use super::thumbs::Source;
 use crate::app::{Library, MosaicDraft, MosaicShape, PortraitChoice};
@@ -45,8 +46,9 @@ impl Keepsakes {
         Self { making: None, born: None, birth: TextInput::new(cx), dating: false, preview: None, shape: MosaicShape::default() }
     }
 
-    pub(super) fn previewing(&self) -> bool {
-        self.preview.is_some()
+    /// L'aperçu ouvert, tant que sa personne reste choisie.
+    fn preview_of(&self, selected: Option<PersonId>) -> Option<&Preview> {
+        self.preview.as_ref().filter(|preview| Some(preview.person) == selected)
     }
 }
 
@@ -72,7 +74,6 @@ impl Keepsake {
         }
     }
 
-    /// Fabrique le souvenir dans `folder` ; rend ce qu'il faut en dire, et le fichier à montrer.
     /// Portraits à faire valider avant de créer le souvenir, et ce qu'on dit
     /// pendant leur choix ; `None` pour un souvenir sans aperçu.
     fn choices(self) -> Option<(&'static str, fn(&Library, PersonId) -> anyhow::Result<Vec<Vec<PortraitChoice>>>)> {
@@ -84,6 +85,7 @@ impl Keepsake {
         }
     }
 
+    /// Fabrique le souvenir dans `folder` ; rend ce qu'il faut en dire, et le fichier à montrer.
     /// `faces` : le portrait validé de chaque période de l'aperçu.
     fn make(
         self,
@@ -153,7 +155,7 @@ impl Gallery {
         let kept = self.catalog.create_album(&title).and_then(|album| self.catalog.set_in_album(album, &ids, true).map(|()| album));
         match kept {
             Ok(album) => {
-                self.notice = Some(format!("{} dans l'album « {title} ».", super::words::count(ids.len(), "photo rangée")));
+                self.tell(format!("{} dans l'album « {title} ».", super::words::count(ids.len(), "photo rangée")));
                 self.albums.open = true;
                 self.show_person(None, cx);
                 self.set_scope(Scope::Album(album), cx);
@@ -176,7 +178,7 @@ impl Gallery {
             self.best_of_title(mood),
             super::words::count(self.ids.len(), "photo")
         );
-        let keep = chip(("best-of-keep", 0), "En faire un album", false)
+        let keep = button("best-of-keep", "En faire un album", Look::Plain)
             .on_click(cx.listener(move |this, _, _, cx| this.keep_best_of(mood, cx)));
         (hint, Some(keep))
     }
@@ -235,7 +237,7 @@ impl Gallery {
             this.keepsakes.making = None;
             match periods {
                 Ok(periods) => {
-                    this.close_preview(cx);
+                    this.uncover_grid(cx);
                     this.keepsakes.preview = Some(Preview { person, keepsake, periods, mosaic: None });
                     this.show_mosaic(cx);
                 }
@@ -244,6 +246,10 @@ impl Gallery {
             cx.notify();
         });
         cx.notify();
+    }
+
+    pub(super) fn previewing(&self) -> bool {
+        self.keepsakes.preview_of(self.people.selected).is_some()
     }
 
     pub(super) fn close_preview(&mut self, cx: &mut Context<Self>) {
@@ -275,7 +281,7 @@ impl Gallery {
         cx.notify();
     }
 
-    /// « Ce n'est pas la bonne personne » : le visage quitte la personne, et
+    /// « Ce n'est pas cette personne » : le visage quitte la personne, et
     /// le portrait suivant de la période prend sa place.
     fn wrong_person_in_preview(&mut self, at: usize, cx: &mut Context<Self>) {
         if self.keepsakes.making.is_some() {
@@ -290,21 +296,14 @@ impl Gallery {
         if preview.keepsake == Keepsake::Years {
             preview.periods.retain(|period| !period.is_empty());
         }
-        let library = self.library.clone();
-        Self::background(cx, move || library.detach_face(face), |this, detached, cx| {
-            match detached {
-                Ok(()) => this.face_corrected(),
-                Err(err) => this.report("Le retrait", &err),
-            }
-            this.reload(cx);
-        });
+        self.correct_faces("Le retrait", move |library| library.detach_face(face), cx);
         self.show_mosaic(cx);
         cx.notify();
     }
 
     /// Aperçu d'un souvenir, par-dessus la grille.
     pub(super) fn render_preview(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let preview = self.keepsakes.preview.as_ref().filter(|preview| Some(preview.person) == self.people.selected)?;
+        let preview = self.keepsakes.preview_of(self.people.selected)?;
         let keepsake = preview.keepsake;
         let calendar = matches!(keepsake, Keepsake::Calendar(_));
         let shown: Vec<(Option<PortraitChoice>, usize)> = preview.periods.iter().map(|period| (period.first().cloned(), period.len())).collect();
@@ -314,6 +313,7 @@ impl Gallery {
         let image = |choice: &PortraitChoice| if calendar { choice.media } else { choice.face };
         let wanted: Vec<i64> = shown.iter().filter_map(|(choice, _)| choice.as_ref().map(image)).collect();
         self.request_images(source, &wanted, cx);
+        let wrong_label = format!("Ce n'est pas {}", self.selected_name().unwrap_or_else(|| "cette personne".into()));
         let cache = if calendar { &self.thumbs } else { &self.people.portraits };
         let cards: Vec<_> = shown
             .into_iter()
@@ -322,15 +322,15 @@ impl Gallery {
                 let picture = div().id(("preview-picture", at)).w(px(width)).h(px(PREVIEW_SIDE)).rounded_md().overflow_hidden();
                 let picture = match choice.as_ref().and_then(|choice| cache.get(image(choice))) {
                     Some(loaded) => picture.child(img(loaded.clone()).size_full().object_fit(ObjectFit::Cover)),
-                    None => picture.bg(rgb(0x2a2a2a)),
+                    None => picture.bg(rgb(CONTROL)),
                 };
                 let caption = choice.as_ref().map_or_else(|| "Aucune photo".to_string(), |choice| choice.caption.clone());
                 let wrong = choice.is_some().then(|| {
-                    tag(("preview-wrong", at), "Ce n'est pas la bonne personne".to_string(), false)
+                    button(("preview-wrong", at), wrong_label.clone(), Look::Plain)
                         .on_click(cx.listener(move |this, _, _, cx| this.wrong_person_in_preview(at, cx)))
                 });
                 let change = (choices > 1).then(|| {
-                    tag(("preview-change", at), "Changer de photo".to_string(), false)
+                    button(("preview-change", at), "Changer de photo".to_string(), Look::Plain)
                         .on_click(cx.listener(move |this, _, _, cx| this.change_preview_photo(at, cx)))
                 });
                 div()
@@ -342,7 +342,7 @@ impl Gallery {
                     .text_xs()
                     .children(calendar.then(|| div().text_base().child(MONTHS[at % 12])))
                     .child(picture)
-                    .child(div().text_sm().text_color(rgb(if calendar { 0x909090 } else { 0xe0e0e0 })).child(caption))
+                    .child(div().text_sm().text_color(rgb(if calendar { MUTED } else { TEXT })).child(caption))
                     .children(wrong)
                     .children(change)
             })
@@ -355,8 +355,8 @@ impl Gallery {
                 "Créer la page…",
             ),
         };
-        let create = chip(("preview-create", 0), create, true).on_click(cx.listener(move |this, _, _, cx| this.make_keepsake(keepsake, cx)));
-        let cancel = chip(("preview-cancel", 0), "Annuler", false).on_click(cx.listener(|this, _, _, cx| this.close_preview(cx)));
+        let create = button("preview-create", create, Look::Main).on_click(cx.listener(move |this, _, _, cx| this.make_keepsake(keepsake, cx)));
+        let cancel = button("preview-cancel", "Annuler", Look::Plain).on_click(cx.listener(|this, _, _, cx| this.close_preview(cx)));
         let shape = self.keepsakes.preview.as_ref().filter(|preview| preview.keepsake == Keepsake::Mosaic).map(|preview| self.render_mosaic(preview, cx));
         Some(
             div()
@@ -364,7 +364,7 @@ impl Gallery {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(rgb(0x1a1a1a))
+                .bg(rgb(BACKGROUND))
                 .flex()
                 .flex_col()
                 .child(div().flex().flex_wrap().items_center().gap_2().p_2().child(div().flex_1().child(said)).child(create).child(cancel))
@@ -386,7 +386,7 @@ impl Gallery {
                 let typed = self.keepsakes.birth.text.trim().to_string();
                 let birth = age::parse_birth(&typed);
                 if birth.is_none() && !typed.is_empty() {
-                    self.notice = Some("Date illisible : écrivez-la comme 12/03/2019.".to_string());
+                    self.tell("Date illisible : écrivez-la comme 12/03/2019.".to_string());
                 } else {
                     if let Err(err) = self.catalog.set_birth(person, birth.as_deref()) {
                         self.report("L'enregistrement de la date", &err);
@@ -412,12 +412,12 @@ impl Gallery {
         let person = self.people.selected.filter(|_| !self.people.trash_view)?;
         let best_of = |id, label, mood: Mood| {
             let scope = Scope::BestOf(person, mood);
-            chip((id, 0), label, self.scope == scope).on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
+            toggle(id, label, self.scope == scope).on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
         };
         let previewed = self.keepsakes.preview.as_ref().map(|preview| preview.keepsake);
         // Un souvenir à aperçu montre d'abord ses portraits ; les autres demandent tout de suite le dossier.
         let make = |id, label: String, keepsake: Keepsake| {
-            tag((id, 0), label, previewed == Some(keepsake)).on_click(cx.listener(move |this, _, _, cx| match keepsake.choices() {
+            toggle(id, label, previewed == Some(keepsake)).on_click(cx.listener(move |this, _, _, cx| match keepsake.choices() {
                 Some(_) => this.preview_keepsake(keepsake, cx),
                 None => this.make_keepsake(keepsake, cx),
             }))
@@ -438,7 +438,7 @@ impl Gallery {
                     Some(born) => format!("Né(e) le {}", age::written(born)),
                     None => "Date de naissance…".to_string(),
                 };
-                tag(("keepsake-birth", 0), label, false).on_click(cx.listener(|this, _, window, cx| {
+                button("keepsake-birth", label, Look::Plain).on_click(cx.listener(|this, _, window, cx| {
                     this.keepsakes.dating = true;
                     this.keepsakes.birth.text = this.keepsakes.born.as_deref().map(age::written).unwrap_or_default();
                     this.keepsakes.birth.focus(window, cx);
@@ -454,7 +454,7 @@ impl Gallery {
                 .gap_1()
                 .px_2()
                 .pb_2()
-                .child(div().pr_1().text_color(rgb(0x909090)).child("Souvenirs :"))
+                .child(div().pr_1().text_color(rgb(MUTED)).child("Souvenirs :"))
                 .child(best_of("keepsake-best", "Best-of", Mood::Smiles))
                 .child(best_of("keepsake-grimaces", "Grimaces", Mood::Grimaces))
                 .child(make("keepsake-years", "Au fil des ans…".to_string(), Keepsake::Years))

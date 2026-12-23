@@ -1,6 +1,7 @@
 //! Interface GPUI : adaptateur « pilotant » qui ne parle qu'à [`Library`].
 
 mod avatar;
+mod button;
 mod chooser;
 mod clipboard;
 mod cutout;
@@ -10,7 +11,9 @@ mod keepsakes;
 mod keyboard;
 mod lens;
 mod menu;
+mod palette;
 mod parallax;
+mod question;
 mod people;
 mod scope;
 mod scroll;
@@ -22,6 +25,8 @@ mod timeline;
 mod viewer;
 mod words;
 
+use palette::{BACKGROUND, CARD, FOCUS, MUTED, SOFT, TEXT};
+use button::{button, Look};
 use crate::app::{Library, Progress};
 use crate::domain::ports::{Catalog, ModelPack};
 use crate::domain::{MediaId, Person, PersonId};
@@ -73,7 +78,7 @@ pub struct Gallery {
     /// Fenêtre de choix d'un modèle, quand une fonction en demande un.
     chooser: Option<chooser::Chooser>,
     /// Question posée avant un geste qui ferait perdre quelque chose.
-    confirm: Option<selection::Confirm>,
+    question: Option<question::Question>,
     menu: Option<menu::PhotoMenu>,
     /// Dernier message à lire en haut de la fenêtre.
     notice: Option<String>,
@@ -107,9 +112,9 @@ struct Grid {
 /// Bandeau des personnes ; au clavier, même principe que la zone des vignettes.
 struct People {
     list: Vec<Person>,
-    /// Vrai quand le bandeau montre la corbeille des personnes.
+    /// Vrai quand le bandeau montre les personnes écartées.
     trash_view: bool,
-    /// Nombre de personnes dans la corbeille.
+    /// Nombre de personnes écartées.
     trashed: usize,
     /// Nombre de fusions de personnes qu'on peut encore annuler.
     undoable: usize,
@@ -150,8 +155,6 @@ struct Picks {
     picked: HashSet<MediaId>,
     /// Point de départ d'une plage cochée avec Maj.
     anchor: Option<usize>,
-    /// Photos dont la mise à la corbeille attend confirmation.
-    confirm_trash: Option<Vec<MediaId>>,
 }
 
 struct Albums {
@@ -238,7 +241,7 @@ impl Gallery {
                 closer: people::closer::Closer::default(),
             },
             search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
-            picks: Picks { picked: HashSet::new(), anchor: None, confirm_trash: None },
+            picks: Picks { picked: HashSet::new(), anchor: None },
             albums: Albums { list: Vec::new(), open: false, name: TextInput::new(cx), naming: false },
             keepsakes: keepsakes::Keepsakes::new(cx),
             timeline: Timeline {
@@ -257,7 +260,7 @@ impl Gallery {
             settings: None,
             packs: Vec::new(),
             chooser: None,
-            confirm: None,
+            question: None,
             menu: None,
             notice: None,
             scope: scope::Scope::All,
@@ -365,7 +368,7 @@ impl Gallery {
     /// Lance la recherche en arrière-plan ; une requête vide revient à tout afficher.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.input.text.trim().to_string();
-        self.close_face_screen(cx);
+        self.uncover_grid(cx);
         self.search.run += 1;
         self.search.searching = !query.is_empty();
         self.scope = scope::Scope::All;
@@ -463,9 +466,9 @@ impl Gallery {
                         .size_full()
                         .rounded_sm()
                         .overflow_hidden()
-                        .bg(rgb(0x262626))
+                        .bg(rgb(CARD))
                         .border_2()
-                        .border_color(if cursor == Some(index) { rgb(icons::FOCUS) } else { rgb(0x1a1a1a) });
+                        .border_color(if cursor == Some(index) { rgb(FOCUS) } else { rgb(BACKGROUND) });
                     let group = gpui::SharedString::from(format!("cell-{id}"));
                     div()
                         .id(("cell", id as usize))
@@ -529,6 +532,17 @@ impl Gallery {
             .collect()
     }
 
+    /// Vrai quand un écran couvre la grille : ses touches agiraient sur des photos cachées.
+    fn grid_covered(&self) -> bool {
+        self.on_face_screen() || self.previewing()
+    }
+
+    /// Referme l'écran qui couvre la grille.
+    fn uncover_grid(&mut self, cx: &mut Context<Self>) {
+        self.close_face_screen(cx);
+        self.close_preview(cx);
+    }
+
     /// Ce qu'on lit à la place de la grille quand elle est vide : l'accueil
     /// au premier lancement, ou l'absence de résultat d'une recherche.
     fn render_empty(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -541,7 +555,7 @@ impl Gallery {
             return Some(
                 centred()
                     .child(div().text_lg().child(format!("Aucune photo ne correspond à « {query} ».")))
-                    .child(div().text_color(rgb(0x909090)).child("Essayez d'autres mots, ou Échap dans le champ pour revoir toutes les photos.")),
+                    .child(div().text_color(rgb(MUTED)).child("Essayez d'autres mots, ou Échap dans le champ pour revoir toutes les photos.")),
             );
         }
         if self.search.results.is_some() || self.scope != scope::Scope::All || self.people.selected.is_some() || self.progress.active > 0 {
@@ -550,13 +564,12 @@ impl Gallery {
         Some(
             centred()
                 .child(div().text_xl().child("Bienvenue dans Photodex"))
-                .child(div().max_w(px(520.0)).text_center().text_color(rgb(0xc0c0c0)).child(
+                .child(div().max_w(px(520.0)).text_center().text_color(rgb(SOFT)).child(
                     "Indiquez le dossier où sont vos photos. Elles restent à leur place et rien n'est envoyé ailleurs : \
                      Photodex les lit, les classe et les rend faciles à retrouver.",
                 ))
                 .child(
-                    settings::action("welcome-add", "Ajouter un dossier de photos")
-                        .bg(rgb(0x2f4f7f))
+                    button("welcome-add", "Ajouter un dossier de photos", Look::Main)
                         .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
                 ),
         )
@@ -601,13 +614,13 @@ impl Gallery {
                     .on_click(cx.listener(|this, _, _, _| this.library.refresh())),
             )
             .child(icons::separator())
-            .child(icons::icon("search").text_color(rgb(0x909090)))
+            .child(icons::icon("search").text_color(rgb(MUTED)))
             .child(
                 self.search.input
                     .render("search", "Rechercher : montagne, Paulette à la mer…", window, typing(cx, |this| Some(&mut this.search.input)))
                     .on_key_down(cx.listener(Self::on_search_key)),
             )
-            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().px_2().text_color(rgb(0x909090)).child(self.status()))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().px_2().text_color(rgb(MUTED)).child(self.status()))
             .children(self.render_picks(cx))
             .child(self.render_scopes(cx))
             .child(icons::separator())
@@ -615,7 +628,7 @@ impl Gallery {
                 icon_button("fewer", "minus", "Vignettes plus grandes")
                     .on_click(cx.listener(|this, _, _, cx| this.change_columns(-1, cx))),
             )
-            .child(icons::icon("grid-3x3").text_color(rgb(0x909090)))
+            .child(icons::icon("grid-3x3").text_color(rgb(MUTED)))
             .child(div().w(px(20.0)).text_center().child(columns.to_string()))
             .child(
                 icon_button("more", "plus", "Vignettes plus petites")
@@ -624,7 +637,7 @@ impl Gallery {
             .child(icons::separator())
             .child(
                 icon_button("settings", "settings", "Réglages")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
     }
 }
@@ -649,8 +662,8 @@ impl Render for Gallery {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1a1a1a))
-            .text_color(rgb(0xe0e0e0))
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
             .text_sm()
             .on_key_down(cx.listener(Self::on_root_key));
         // Visionneuse ouverte : elle couvre tout. Le reste n'est pas dessiné,
@@ -659,14 +672,14 @@ impl Render for Gallery {
             return root
                 .children(self.render_viewer(window, cx))
                 .children(self.render_chooser(cx))
-                .children(self.render_confirm(cx))
+                .children(self.render_question(cx))
                 .into_any_element();
         }
         if self.settings.is_some() {
             return root
                 .children(self.render_settings(window, cx))
                 .children(self.render_chooser(cx))
-                .children(self.render_confirm(cx))
+                .children(self.render_question(cx))
                 .into_any_element();
         }
         root
@@ -708,7 +721,7 @@ impl Render for Gallery {
             .children(self.render_settings(window, cx))
             .children(self.render_chooser(cx))
             .children(self.render_menu(cx))
-            .children(self.render_confirm(cx))
+            .children(self.render_question(cx))
             .into_any_element()
     }
 }

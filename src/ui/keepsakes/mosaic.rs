@@ -1,13 +1,13 @@
 //! Aperçu d'une mosaïque : sa forme, et l'image qu'on grossit pour juger
 //! des vignettes à la taille choisie.
 
+use crate::ui::palette::{CONTROL, MUTED};
+use crate::ui::button::{button, Look, toggle};
 use super::{Keepsake, Preview};
 use crate::app::{MosaicDraft, MosaicShape};
 use crate::domain::mosaic::Zone;
 use crate::ui::Gallery;
-use crate::ui::editor::chip;
 use crate::ui::lens::{self, Lens};
-use crate::ui::scope::tag;
 use crate::ui::settings::megabytes;
 use crate::ui::viewer::to_render_image;
 use crate::ui::words;
@@ -210,13 +210,13 @@ impl Gallery {
     /// Réglages d'une mosaïque, et la mosaïque qu'on grossit.
     pub(super) fn render_mosaic(&self, preview: &Preview, cx: &mut Context<Self>) -> gpui::Div {
         let shape = self.keepsakes.shape;
-        let label = |text: &'static str| div().w(px(170.0)).text_color(rgb(0x909090)).child(text);
+        let label = |text: &'static str| div().w(px(170.0)).text_color(rgb(MUTED)).child(text);
         let cols = COLS.into_iter().map(|cols| {
-            tag(("mosaic-cols", cols as usize), cols.to_string(), shape.cols == cols)
+            toggle(("mosaic-cols", cols as usize), cols.to_string(), shape.cols == cols)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_mosaic_cols(cols, cx)))
         });
         let sides = SIDES.into_iter().filter(|side| shape.cols * side <= WIDEST).map(|side| {
-            tag(("mosaic-side", side as usize), format!("{side} points"), shape.side == side)
+            toggle(("mosaic-side", side as usize), format!("{side} points"), shape.side == side)
                 .on_click(cx.listener(move |this, _, window, cx| this.set_mosaic_side(side, window, cx)))
         });
         let said = format!(
@@ -232,12 +232,12 @@ impl Gallery {
             .gap_2()
             .child(div().flex().flex_wrap().items_center().gap_1().child(label("Vignettes par côté :")).children(cols))
             .child(div().flex().flex_wrap().items_center().gap_1().child(label("Taille d'une vignette :")).children(sides))
-            .child(div().text_sm().text_color(rgb(0x909090)).child(said));
-        let stage = div().id("mosaic-stage").relative().size(px(SHOWN)).rounded_md().overflow_hidden().bg(rgb(0x2a2a2a));
+            .child(div().text_sm().text_color(rgb(MUTED)).child(said));
+        let stage = div().id("mosaic-stage").relative().size(px(SHOWN)).rounded_md().overflow_hidden().bg(rgb(CONTROL));
         let Some(view) = &preview.mosaic else { return settings.child(stage) };
 
         let whole = (view.lens.zoom > 1.0).then(|| {
-            chip(("mosaic-whole", 0), "Vue entière", false).on_click(cx.listener(|this, _, window, cx| this.reset_mosaic_view(window, cx)))
+            button("mosaic-whole", "Vue entière", Look::Plain).on_click(cx.listener(|this, _, window, cx| this.reset_mosaic_view(window, cx)))
         });
         let hint = div()
             .flex()
@@ -245,7 +245,7 @@ impl Gallery {
             .gap_2()
             .h(px(32.0))
             .text_sm()
-            .text_color(rgb(0x909090))
+            .text_color(rgb(MUTED))
             .child(format!("Molette ou pincement : grossir. Glisser : déplacer. {} %", (view.lens.zoom * 100.0).round()))
             .children(whole);
         let (left, top, wide, high) = view.lens.frame(STAGE, STAGE);
