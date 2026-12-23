@@ -22,7 +22,7 @@ pub(super) struct Keepsakes {
     making: Option<&'static str>,
     /// Date de naissance de la personne choisie, 'YYYY-MM-DD'.
     pub(super) born: Option<String>,
-    birth: TextInput,
+    pub(super) birth: TextInput,
     /// Vrai pendant la saisie de la date de naissance.
     dating: bool,
     /// Aperçu d'un souvenir, à vérifier avant de le créer.
@@ -236,6 +236,10 @@ impl Gallery {
         Self::background(cx, move || choices(&library, person), move |this, periods, cx| {
             this.keepsakes.making = None;
             match periods {
+                Ok(_) if this.people.selected != Some(person) => {}
+                Ok(_) if this.on_face_screen() => {
+                    this.tell("Les portraits du souvenir sont choisis. Fermez les visages, puis redemandez-le pour voir son aperçu.".into());
+                }
                 Ok(periods) => {
                     this.uncover_grid(cx);
                     this.keepsakes.preview = Some(Preview { person, keepsake, periods, mosaic: None });

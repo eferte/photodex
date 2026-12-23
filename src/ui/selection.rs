@@ -1,6 +1,7 @@
 //! Sélection de photos dans la grille, et mise à la corbeille du système.
 
 use super::palette::{ACTIVE, BAR, CARD, FOCUS, HOVER};
+use super::button::{button, Look};
 use super::Gallery;
 use super::icons::{icon, icon_button};
 use super::question::Confirm;
@@ -224,6 +225,7 @@ impl Gallery {
                 .rounded_md()
                 .bg(rgb(CARD))
                 .child(div().flex_1().min_w_0().child(notice))
+                .children(self.undo_offered.then(|| Self::undo_button("notice-undo", cx)))
                 .child(icon_button("notice-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
                     this.notice = None;
                     cx.notify();
@@ -242,6 +244,18 @@ impl Gallery {
             self.viewer.message = Some(text.clone());
         }
         self.notice = Some(text);
+        self.undo_offered = false;
+    }
+
+    /// Annonce une correction de visages, avec de quoi l'annuler.
+    pub(super) fn tell_corrected(&mut self, text: String) {
+        self.tell(text);
+        self.undo_offered = true;
+    }
+
+    fn undo_button(id: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let label = format!("Annuler ({}+Z)", words::COMMAND_KEY);
+        button(id, label, Look::Plain).flex_none().on_click(cx.listener(|this, _, _, cx| this.undo_correction(cx)))
     }
 
     /// Dans la visionneuse : dernier message (échec, copie enregistrée…),
@@ -260,6 +274,7 @@ impl Gallery {
                     .rounded_md()
                     .bg(rgba(BAR))
                     .child(div().min_w_0().child(message))
+                    .children(self.undo_offered.then(|| Self::undo_button("message-undo", cx)))
                     .child(icon_button("message-close", "x", "Fermer ce message").on_click(cx.listener(|this, _, _, cx| {
                         this.viewer.message = None;
                         cx.notify();

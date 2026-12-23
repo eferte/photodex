@@ -82,6 +82,8 @@ pub struct Gallery {
     menu: Option<menu::PhotoMenu>,
     /// Dernier message à lire en haut de la fenêtre.
     notice: Option<String>,
+    /// Vrai si ce message annonce une correction de visages, qu'on peut annuler.
+    undo_offered: bool,
     /// Tri en cours de la grille, et place de chaque photo dans les rafales.
     scope: scope::Scope,
     marks: std::collections::HashMap<MediaId, scope::Mark>,
@@ -131,12 +133,16 @@ struct People {
     scroll: ScrollHandle,
     /// Première et dernière correction de visage qui attendent un réexamen.
     corrected: Option<(Instant, Instant)>,
+    /// Vrai si des visages semblables ont suivi la dernière correction.
+    followed: bool,
     /// Vrai pendant qu'un réexamen tourne.
     reviewing: bool,
     /// Vérification des visages d'une personne, quand elle est ouverte.
     check: Option<people::check::FaceCheck>,
     /// Écran des visages sans nom, quand il est ouvert.
     unnamed: Option<people::unnamed::Unnamed>,
+    /// Numéro du dernier écran demandé ou refermé, pour ignorer celui qui arrive trop tard.
+    screen: u64,
     closer: people::closer::Closer,
 }
 
@@ -239,6 +245,8 @@ impl Gallery {
                 check: None,
                 unnamed: None,
                 closer: people::closer::Closer::default(),
+                screen: 0,
+                followed: false,
             },
             search: Search { input: TextInput::new(cx), results: None, run: 0, searching: false },
             picks: Picks { picked: HashSet::new(), anchor: None },
@@ -263,6 +271,7 @@ impl Gallery {
             question: None,
             menu: None,
             notice: None,
+            undo_offered: false,
             scope: scope::Scope::All,
             marks: Default::default(),
             paths: Default::default(),

@@ -28,7 +28,15 @@ impl Gallery {
         self.people.check.is_some() || self.people.unnamed.is_some()
     }
 
+    /// Annonce qu'un écran de visages se prépare : il ne s'ouvrira que si
+    /// [`People::screen`](crate::ui::People) porte encore ce numéro.
+    pub(super) fn await_face_screen(&mut self) -> u64 {
+        self.people.screen += 1;
+        self.people.screen
+    }
+
     pub(in crate::ui) fn close_face_screen(&mut self, cx: &mut Context<Self>) {
+        self.people.screen += 1;
         (self.people.check, self.people.unnamed) = (None, None);
         self.people.closer.hovered = None;
         if let Some((_, image, _)) = self.people.closer.wider.take() {

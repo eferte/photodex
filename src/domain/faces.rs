@@ -24,8 +24,11 @@ const MAYBE_SAME: f32 = 0.4;
 /// souvent flous, ressemblent un peu à tout le monde.
 const REFUSED_DOUBT: f32 = 0.1;
 /// Part d'un cadre de visage tombée dans un autre à partir de laquelle les
-/// deux désignent le même visage : un visage n'en contient pas un autre.
-pub const NESTED: f32 = 0.8;
+/// deux désignent le même visage, si leurs tailles sont proches ([`ALIKE`]).
+const NESTED: f32 = 0.8;
+/// Part que la surface du petit cadre fait au moins de celle du grand : en
+/// dessous, c'est un autre visage, plus loin ou plus petit.
+const ALIKE: f32 = 0.2;
 
 pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -77,9 +80,10 @@ pub fn covered(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 }
 
 /// Vrai si les deux cadres désignent le même visage : ils se recouvrent
-/// au-delà de `most`, ou l'un est dans l'autre.
+/// au-delà de `most`, ou l'un, de taille proche, est dans l'autre.
 pub fn same_spot(a: &[f32; 4], b: &[f32; 4], most: f32) -> bool {
-    overlap(a, b) > most || covered(a, b) >= NESTED
+    let (one, other) = (a[2] * a[3], b[2] * b[3]);
+    overlap(a, b) > most || covered(a, b) >= NESTED && one.min(other) >= ALIKE * one.max(other)
 }
 
 /// Empreinte d'un visage et média où il figure.
@@ -370,6 +374,28 @@ pub struct Placed {
     pub face: KnownFace,
     /// Vrai si c'est l'utilisateur qui l'a rangé là : un exemple sûr.
     pub confirmed: bool,
+    /// Vrai si l'utilisateur ne sait pas dire qui c'est : ni exemple, ni erreur.
+    pub unsure: bool,
+}
+
+/// Où en est un visage : sa personne, et ce que l'utilisateur en a dit.
+pub struct FaceState {
+    pub id: FaceId,
+    pub media: MediaId,
+    /// Avec `media`, reconnaît le visage : une nouvelle analyse redonne les identifiants.
+    pub sharpness: f64,
+    pub person: Option<PersonId>,
+    /// Prénom de la personne ; sans prénom, `apart` et `trashed` la décrivent.
+    pub name: Option<String>,
+    pub apart: bool,
+    pub trashed: bool,
+    /// Autre visage de la même personne sans prénom, laissé en place par le geste.
+    pub beside: Option<FaceId>,
+    pub confirmed: bool,
+    pub unsure: bool,
+    pub discarded: bool,
+    /// Personnes qu'il n'est pas, et si le refus visait tout son groupe.
+    pub refusals: Vec<(PersonId, bool)>,
 }
 
 /// Personne où sont partis des visages que l'utilisateur a retirés d'une autre.
@@ -597,7 +623,7 @@ mod tests {
     /// puis visages confirmés d'empreintes `sure`.
     fn placed(unsure: &[[f32; 2]], sure: &[[f32; 2]]) -> Vec<Placed> {
         let all = unsure.iter().map(|e| (e, false)).chain(sure.iter().map(|e| (e, true)));
-        all.enumerate().map(|(i, (embedding, confirmed))| Placed { id: i as FaceId + 1, face: face(*embedding), confirmed }).collect()
+        all.enumerate().map(|(i, (embedding, confirmed))| Placed { id: i as FaceId + 1, face: face(*embedding), confirmed, unsure: false }).collect()
     }
 
     fn review(faces: Vec<Placed>, rival: Vec<Placed>) -> Review {
@@ -740,11 +766,13 @@ mod tests {
 
     #[test]
     fn a_frame_inside_another_is_the_same_face() {
-        let (large, inside, beside) = ([0.2, 0.2, 0.4, 0.4], [0.3, 0.3, 0.1, 0.1], [0.55, 0.2, 0.4, 0.4]);
-        assert!(overlap(&large, &inside) < 0.1);
+        let (large, inside, beside) = ([0.2, 0.2, 0.4, 0.4], [0.3, 0.3, 0.2, 0.2], [0.55, 0.2, 0.4, 0.4]);
+        assert!(overlap(&large, &inside) < 0.3);
         assert!(covered(&large, &inside) > 0.99);
         assert!(same_spot(&large, &inside, 0.3));
         assert!(covered(&large, &beside) < 0.2);
         assert!(!same_spot(&large, &beside, 0.3));
+        // Bien plus petit : le visage de quelqu'un d'autre.
+        assert!(!same_spot(&large, &[0.3, 0.3, 0.1, 0.1], 0.3));
     }
 }

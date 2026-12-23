@@ -3,14 +3,30 @@
 
 use super::faces::{Placed, similarity};
 use super::{FaceId, MediaId, Picture};
+use std::collections::HashSet;
 
 /// Côté de la vue élargie, en côtés de visage.
 const WIDER: f32 = 4.0;
 
+/// Ce qui reste à vérifier chez une personne.
+pub struct ToCheck {
+    /// Visages jamais tranchés, les plus douteux d'abord.
+    pub waiting: Vec<(FaceId, MediaId)>,
+    /// Visages dont l'utilisateur a dit qu'il ne savait pas, dans le même ordre.
+    pub aside: Vec<(FaceId, MediaId)>,
+    pub confirmed: usize,
+}
+
+pub fn to_check(faces: &[Placed]) -> ToCheck {
+    let unsure: HashSet<FaceId> = faces.iter().filter(|placed| placed.unsure).map(|placed| placed.id).collect();
+    let (aside, waiting) = doubtful_first(faces).into_iter().partition(|(face, _)| unsure.contains(face));
+    ToCheck { waiting, aside, confirmed: faces.iter().filter(|placed| placed.confirmed).count() }
+}
+
 /// Visages non confirmés de `faces`, du moins au plus ressemblant au visage
 /// moyen de la personne : les erreurs viennent d'abord. Le visage moyen est
 /// celui des visages confirmés, s'il y en a.
-pub fn doubtful_first(faces: &[Placed]) -> Vec<(FaceId, MediaId)> {
+fn doubtful_first(faces: &[Placed]) -> Vec<(FaceId, MediaId)> {
     let sure = faces.iter().any(|placed| placed.confirmed);
     let mut mean = vec![0.0; faces.first().map_or(0, |placed| placed.face.embedding.len())];
     for placed in faces.iter().filter(|placed| placed.confirmed || !sure) {
@@ -46,7 +62,7 @@ mod tests {
     use crate::domain::faces::KnownFace;
 
     fn placed(id: FaceId, embedding: [f32; 2], confirmed: bool) -> Placed {
-        Placed { id, face: KnownFace { media: 100 + id, embedding: embedding.to_vec(), refused: false }, confirmed }
+        Placed { id, face: KnownFace { media: 100 + id, embedding: embedding.to_vec(), refused: false }, confirmed, unsure: false }
     }
 
     #[test]

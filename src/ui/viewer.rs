@@ -250,6 +250,8 @@ pub(super) fn to_render_image(picture: Picture) -> Arc<RenderImage> {
 impl Gallery {
     pub(super) fn open_viewer(&mut self, id: MediaId, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer.focus.focus(window, cx);
+        // Un écran de visages en préparation ne s'ouvre plus derrière la photo.
+        self.people.screen += 1;
         self.show(Some(id), cx);
     }
 
@@ -561,7 +563,11 @@ impl Gallery {
         if (modifiers.platform || modifiers.control) && matches!(event.keystroke.key.as_str(), "z" | "y") {
             // Pendant l'effet de parallaxe, il n'y a pas de retouche à annuler.
             let effect = self.viewer.in_effect();
-            return if !effect { self.undo(redo, cx) };
+            return match effect {
+                true => {}
+                false if !redo && !self.viewer.editing() && self.viewer.earlier.is_empty() => self.undo_correction(cx),
+                false => self.undo(redo, cx),
+            };
         }
         match event.keystroke.key.as_str() {
             "escape" if self.viewer.parallax().is_some() => self.leave_parallax(cx),

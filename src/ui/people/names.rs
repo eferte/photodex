@@ -4,7 +4,7 @@
 use crate::ui::palette::{ACTIVE, HOVER, MUTED};
 use crate::ui::Gallery;
 use crate::ui::text_input::{KeyOutcome, TextInput, Typing};
-use gpui::{ClickEvent, Context, Div, KeyDownEvent, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, Div, KeyDownEvent, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb};
 
 /// Hauteur de la liste avant qu'elle défile.
 const ROWS: f32 = 280.0;
@@ -19,6 +19,7 @@ pub(in crate::ui) struct NameField {
     at: Option<usize>,
     /// Vrai dès que le champ a été modifié : la liste suit alors ce qui est tapé.
     edited: bool,
+    scroll: ScrollHandle,
 }
 
 pub(in crate::ui) enum NameKey {
@@ -43,7 +44,7 @@ fn offered(known: &Names, typed: &str) -> Names {
 
 impl NameField {
     pub(in crate::ui) fn new(cx: &mut gpui::App) -> Self {
-        Self { input: TextInput::new(cx), known: Vec::new(), at: None, edited: false }
+        Self { input: TextInput::new(cx), known: Vec::new(), at: None, edited: false, scroll: ScrollHandle::new() }
     }
 
     /// Repart d'un champ qui contient `name`, sans prénom proposé.
@@ -52,12 +53,14 @@ impl NameField {
         self.known.clear();
         self.at = None;
         self.edited = false;
+        self.scroll.scroll_to_item(0);
     }
 
     /// Le prénom change sous les doigts : la liste repart du texte tapé.
     pub(in crate::ui) fn typed(&mut self) {
         self.at = None;
         self.edited = true;
+        self.scroll.scroll_to_item(0);
     }
 
     fn rows(&self) -> Names {
@@ -91,6 +94,9 @@ impl NameField {
                 KeyOutcome::Edited => self.typed(),
                 KeyOutcome::Ignored => return NameKey::Ignored,
             },
+        }
+        if let Some(at) = self.at {
+            self.scroll.scroll_to_item(at);
         }
         NameKey::Changed
     }
@@ -135,6 +141,7 @@ impl NameField {
                 .id("name-rows")
                 .max_h(px(ROWS))
                 .overflow_y_scroll()
+                .track_scroll(&self.scroll)
                 .role(gpui::Role::ListBox)
                 .aria_label("Prénoms proposés")
                 .children(rows),

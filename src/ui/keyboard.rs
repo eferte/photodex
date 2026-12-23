@@ -43,6 +43,12 @@ impl Gallery {
             self.grid.focus.focus(window, cx);
             return cx.stop_propagation();
         }
+        let modifiers = event.keystroke.modifiers;
+        let undo = event.keystroke.key == "z" && modifiers.secondary(cx) && !modifiers.shift;
+        if undo && self.settings.is_none() && self.question.is_none() && self.viewer.current().is_none() && !self.in_text_field(window) {
+            self.undo_correction(cx);
+            return cx.stop_propagation();
+        }
         if event.keystroke.key != "tab" {
             return;
         }
@@ -58,6 +64,13 @@ impl Gallery {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// Vrai si les touches vont à un champ de texte de la fenêtre principale.
+    fn in_text_field(&self, window: &Window) -> bool {
+        [&self.search.input, &self.people.name, &self.albums.name, &self.timeline.name, &self.keepsakes.birth]
+            .iter()
+            .any(|input| input.is_focused(window))
     }
 
     /// Amène la vignette `index` sous le curseur et à l'écran.

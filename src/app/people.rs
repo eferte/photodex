@@ -1,7 +1,7 @@
 //! Visages et personnes : nommer, corriger, regrouper, réexaminer.
 
 use super::{FaceReport, Library, Reviewed};
-use crate::domain::faces::{self, Groups};
+use crate::domain::faces::{self, FaceState, Groups};
 use crate::domain::ports::Catalog;
 use crate::domain::{FaceId, MediaId, PersonId, Picture, check};
 use anyhow::{Context as _, Result};
@@ -20,7 +20,39 @@ pub struct UnnamedFace {
     pub likely: Option<String>,
 }
 
+/// Corrections qu'on peut annuler, l'une après l'autre.
+const UNDOABLE: usize = 50;
+
 impl Library {
+    /// Fait `work`, qui corrige `faces`, et retient de quoi l'annuler.
+    fn correct<T>(&self, faces: &[FaceId], group: bool, work: impl FnOnce(&mut dyn Catalog) -> Result<T>) -> Result<T> {
+        let mut catalog = self.catalog()?;
+        let before = catalog.face_states(faces, group)?;
+        let done = work(&mut *catalog)?;
+        self.remember(before);
+        Ok(done)
+    }
+
+    fn remember(&self, before: Vec<FaceState>) {
+        let mut corrections = self.corrections.lock().unwrap();
+        corrections.push(before);
+        if corrections.len() > UNDOABLE {
+            corrections.remove(0);
+        }
+    }
+
+    /// Annule la dernière correction de visages et rend les visages remis en
+    /// place ; `None` s'il n'y en a plus à annuler.
+    pub fn undo_correction(&self) -> Result<Option<Vec<FaceId>>> {
+        let mut catalog = self.catalog()?;
+        let Some(before) = self.corrections.lock().unwrap().pop() else { return Ok(None) };
+        let restored = catalog.restore_faces(&before);
+        if restored.is_err() {
+            self.corrections.lock().unwrap().push(before);
+        }
+        restored.map(Some)
+    }
+
     /// Enregistre et nomme un visage que l'utilisateur a entouré à la main
     /// (`bounds` en fractions de l'image).
     pub fn tag_face(&self, media: MediaId, bounds: [f32; 4], name: &str) -> Result<()> {
@@ -28,14 +60,20 @@ impl Library {
         let mut catalog = self.catalog()?;
         // Un visage déjà connu à cet endroit (par exemple d'une personne mise à
         // la corbeille, donc sans cadre) est nommé tel quel, avec tout son groupe.
-        let id = match catalog.face_at(media, bounds)? {
+        let known = catalog.face_at(media, bounds, name)?;
+        let id = match known {
             Some(known) => known,
             None => {
                 let face = reader.face_in(&catalog.media_path(media)?, catalog.media_turns(media)?, bounds)?;
                 catalog.add_face(media, &face)?
             }
         };
+        let mut before = catalog.face_states(&[id], true)?;
+        if known.is_none() {
+            before.iter_mut().for_each(|state| state.discarded = true);
+        }
         catalog.name_face(id, name)?;
+        self.remember(before);
         self.merge_due.store(true, Relaxed);
         Ok(())
     }
@@ -43,7 +81,7 @@ impl Library {
     /// Donne un nom au visage `face`. Les groupes d'inconnus qui lui
     /// ressemblent nettement le rejoindront au prochain [`Self::review`].
     pub fn name_face(&self, face: FaceId, name: &str) -> Result<()> {
-        self.catalog()?.name_face(face, name)?;
+        self.correct(&[face], true, |catalog| catalog.name_face(face, name))?;
         self.merge_due.store(true, Relaxed);
         Ok(())
     }
@@ -51,17 +89,20 @@ impl Library {
     /// Dit que, sur ces médias, `person` est en fait `name` : ses visages y
     /// changent de personne. Rend leur nombre.
     pub fn rename_faces(&self, person: PersonId, media: &[MediaId], name: &str) -> Result<usize> {
-        let mut catalog = self.catalog()?;
-        let faces = catalog.person_faces_on(person, media)?;
-        for face in &faces {
-            catalog.name_face(*face, name)?;
-        }
+        let faces = self.catalog()?.person_faces_on(person, media)?;
+        self.correct(&faces, true, |catalog| faces.iter().try_for_each(|face| catalog.name_face(*face, name)))?;
         self.merge_due.store(true, Relaxed);
         Ok(faces.len())
     }
 
     pub fn detach_face(&self, face: FaceId) -> Result<()> {
-        self.catalog()?.detach_face(face)
+        self.correct(&[face], false, |catalog| catalog.detach_face(face))
+    }
+
+    /// Dit que `person` ne figure pas sur la photo `media`.
+    pub fn detach_person(&self, media: MediaId, person: PersonId) -> Result<()> {
+        let faces = self.catalog()?.person_faces_on(person, &[media])?;
+        self.correct(&faces, false, |catalog| catalog.detach_person(media, person))
     }
 
     /// Visages sans nom et le prénom qui leur va le mieux, s'il y en a un :
@@ -89,25 +130,26 @@ impl Library {
     /// groupes d'inconnus qui lui ressemblent nettement la rejoindront au
     /// prochain [`Self::review`].
     pub fn give_face(&self, face: FaceId, name: &str) -> Result<()> {
-        self.catalog()?.give_face(face, name)?;
+        self.correct(&[face], false, |catalog| catalog.give_face(face, name))?;
         self.merge_due.store(true, Relaxed);
         Ok(())
     }
 
-    /// Visages de `person` que l'utilisateur n'a pas confirmés, les plus
-    /// douteux d'abord, et le nombre de ceux qu'il a confirmés.
-    pub fn faces_to_check(&self, person: PersonId) -> Result<(Vec<(FaceId, MediaId)>, usize)> {
-        let faces = self.catalog()?.person_faces(person)?;
-        let confirmed = faces.iter().filter(|placed| placed.confirmed).count();
-        Ok((check::doubtful_first(&faces), confirmed))
+    pub fn faces_to_check(&self, person: PersonId) -> Result<check::ToCheck> {
+        Ok(check::to_check(&self.catalog()?.person_faces(person)?))
     }
 
     /// Ce que l'utilisateur a dit d'une page de visages : `right` sont bien
-    /// ceux de leur personne, `wrong` la quittent.
-    pub fn check_faces(&self, right: &[FaceId], wrong: &[FaceId]) -> Result<()> {
-        let mut catalog = self.catalog()?;
-        catalog.confirm_faces(right)?;
-        wrong.iter().try_for_each(|face| catalog.detach_face(*face))
+    /// ceux de `person`, `wrong` la quittent, `unsure` sont mis de côté. Un
+    /// réexamen a pu en déplacer entre-temps : ceux-là restent où ils sont.
+    pub fn check_faces(&self, person: PersonId, right: &[FaceId], wrong: &[FaceId], unsure: &[FaceId]) -> Result<()> {
+        let hers: HashSet<FaceId> = self.catalog()?.person_faces(person)?.into_iter().map(|placed| placed.id).collect();
+        let checked: Vec<FaceId> = right.iter().chain(wrong).chain(unsure).copied().filter(|face| hers.contains(face)).collect();
+        self.correct(&checked, false, |catalog| {
+            catalog.confirm_faces(person, right)?;
+            catalog.set_faces_aside(person, unsure)?;
+            wrong.iter().filter(|face| hers.contains(face)).try_for_each(|face| catalog.detach_face(*face))
+        })
     }
 
     /// La photo `media` autour du visage `face`, et le cadre du visage dans cette vue.
@@ -119,7 +161,7 @@ impl Library {
 
     /// Retire le cadre du visage `face` : erreur de détection, ou cadre en double.
     pub fn discard_face(&self, face: FaceId) -> Result<()> {
-        self.catalog()?.discard_face(face)
+        self.correct(&[face], false, |catalog| catalog.discard_face(face))
     }
 
     /// Réexamine les personnes que l'utilisateur a corrigées et fond dans

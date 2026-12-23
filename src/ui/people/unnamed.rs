@@ -11,13 +11,14 @@ use crate::ui::Gallery;
 use crate::ui::text_input::typing;
 use crate::ui::thumbs::Source;
 use crate::ui::words;
-use gpui::{Context, KeyDownEvent, Window, anchored, deferred, div, prelude::*, px, rgb};
-use std::collections::HashMap;
+use gpui::{ClickEvent, Context, KeyDownEvent, MouseDownEvent, Pixels, Point, Window, anchored, deferred, div, prelude::*, px, rgb};
+use std::collections::{HashMap, HashSet};
 
 /// Visages montrés à la fois.
 const PAGE: usize = 300;
 /// Largeur de la liste des prénoms.
 const LIST: f32 = 280.0;
+const SEARCHING: &str = "Recherche des visages sans nom…";
 
 pub(in crate::ui) struct Unnamed {
     /// Les plus ressemblants à une personne nommée d'abord.
@@ -25,6 +26,8 @@ pub(in crate::ui) struct Unnamed {
     /// Rang du premier visage montré.
     from: usize,
     list: Option<NameList>,
+    /// Liste refermée par un appui à côté : son visage, et où était la souris.
+    pressed_out: Option<(FaceId, Point<Pixels>)>,
 }
 
 /// Liste déroulante des prénoms, ouverte sous un visage.
@@ -52,19 +55,23 @@ impl Gallery {
         self.show_person(None, cx);
         // Échap, lu par la grille, referme l'écran.
         self.grid.focus.focus(window, cx);
-        self.tell("Recherche des visages sans nom…".into());
+        self.tell(SEARCHING.into());
+        let asked = self.await_face_screen();
         let library = self.library.clone();
-        Self::background(cx, move || library.unnamed_faces(), |this, found, cx| {
-            this.notice = None;
+        Self::background(cx, move || library.unnamed_faces(), move |this, found, cx| {
+            this.notice.take_if(|notice| notice == SEARCHING);
+            cx.notify();
+            if this.people.screen != asked {
+                return;
+            }
             match found {
                 Ok(faces) if faces.is_empty() => this.tell("Tous les visages assez nets ont un nom.".into()),
                 Ok(faces) => {
                     this.uncover_grid(cx);
-                    this.people.unnamed = Some(Unnamed { faces, from: 0, list: None });
+                    this.people.unnamed = Some(Unnamed { faces, from: 0, list: None, pressed_out: None });
                 }
                 Err(err) => this.tell(words::said(&err)),
             }
-            cx.notify();
         });
         cx.notify();
     }
@@ -88,6 +95,23 @@ impl Gallery {
         });
     }
 
+    /// Après une annulation : les visages `restored` qui n'ont plus de nom
+    /// reviennent en tête de la page montrée.
+    pub(super) fn bring_back_unnamed_faces(&mut self, restored: Vec<FaceId>, cx: &mut Context<Self>) {
+        if self.people.unnamed.is_none() {
+            return;
+        }
+        let library = self.library.clone();
+        Self::background(cx, move || library.unnamed_faces(), move |this, found, cx| {
+            let (Some(unnamed), Ok(found)) = (this.people.unnamed.as_mut(), found) else { return };
+            let shown: HashSet<FaceId> = unnamed.faces.iter().map(|face| face.id).collect();
+            let back = found.into_iter().filter(|face| restored.contains(&face.id) && !shown.contains(&face.id));
+            let from = unnamed.from.min(unnamed.faces.len());
+            unnamed.faces.splice(from..from, back);
+            cx.notify();
+        });
+    }
+
     fn close_if_all_named(&mut self, cx: &mut Context<Self>) {
         if self.people.unnamed.as_ref().is_some_and(|unnamed| unnamed.faces.is_empty()) {
             self.uncover_grid(cx);
@@ -100,6 +124,16 @@ impl Gallery {
             unnamed.from = from;
             unnamed.list = None;
             cx.notify();
+        }
+    }
+
+    /// Clic sur un visage ou sur son ▾. L'appui de ce même clic a pu déjà
+    /// refermer la liste, qu'il ne faut pas rouvrir.
+    fn click_unnamed_face(&mut self, face: FaceId, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self.people.unnamed.as_mut().and_then(|unnamed| unnamed.pressed_out.take());
+        match event {
+            ClickEvent::Mouse(click) if closed == Some((face, click.down.position)) => self.grid.focus.focus(window, cx),
+            _ => self.toggle_name_list(face, window, cx),
         }
     }
 
@@ -134,13 +168,24 @@ impl Gallery {
         self.people.unnamed.as_mut()?.list.as_mut()
     }
 
-    /// Donne `name` à `face`, qui quitte l'écran aussitôt.
+    /// Donne `name` à `face`, qui quitte l'écran aussitôt ; il y revient si
+    /// l'écriture échoue.
     fn name_unnamed_face(&mut self, face: FaceId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(unnamed) = &mut self.people.unnamed else { return };
+        let Some(rank) = unnamed.faces.iter().position(|shown| shown.id == face) else { return };
+        let shown = unnamed.faces[rank].clone();
         unnamed.retain(|shown| shown != face);
         self.grid.focus.focus(window, cx);
-        self.correct_faces("L'enregistrement du nom", move |library| library.give_face(face, &name), cx);
-        self.close_if_all_named(cx);
+        let library = self.library.clone();
+        Self::background(cx, move || library.give_face(face, &name), move |this, done, cx| {
+            if let (Err(_), Some(unnamed)) = (&done, &mut this.people.unnamed) {
+                unnamed.faces.insert(rank.min(unnamed.faces.len()), shown);
+            }
+            let named = done.is_ok();
+            this.faces_corrected("L'enregistrement du nom", done, cx);
+            this.close_if_all_named(cx);
+            this.undo_offered = named;
+        });
         cx.notify();
     }
 
@@ -177,9 +222,10 @@ impl Gallery {
             .border_1()
             .border_color(rgb(EDGE))
             .bg(rgb(CARD))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(move |this, press: &MouseDownEvent, _, cx| {
                 if let Some(unnamed) = &mut this.people.unnamed {
                     unnamed.list = None;
+                    unnamed.pressed_out = Some((face, press.position));
                     cx.notify();
                 }
             }))
@@ -196,11 +242,14 @@ impl Gallery {
 
         let unnamed = self.people.unnamed.as_ref()?;
         let (from, total) = (unnamed.from, unnamed.faces.len());
-        let said = format!(
-            "Visages sans nom : {} à {} sur {total}. Cliquez le prénom proposé s'il est juste ; ▾ pour en choisir ou en créer un autre.",
-            from + 1,
-            from + page.len()
-        );
+        let said = match page.len() {
+            0 => "Enregistrement du dernier prénom…".to_string(),
+            shown => format!(
+                "Visages sans nom : {} à {} sur {total}. Cliquez le prénom proposé s'il est juste ; ▾ pour en choisir ou en créer un autre.",
+                from + 1,
+                from + shown
+            ),
+        };
         let tiles: Vec<_> = page
             .iter()
             .map(|face| {
@@ -208,11 +257,11 @@ impl Gallery {
                 let open = unnamed.list.as_ref().filter(|list| list.face == id);
                 let tile = self
                     .face_tile((id, face.media), None, "Visage sans nom : choisir un prénom".to_string(), cx)
-                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_name_list(id, window, cx)));
+                    .on_click(cx.listener(move |this, event, window, cx| this.click_unnamed_face(id, event, window, cx)));
                 let more = |label: &str| {
                     toggle(("face-names", id as usize), label.to_string(), open.is_some())
                         .text_xs()
-                        .on_click(cx.listener(move |this, _, window, cx| this.toggle_name_list(id, window, cx)))
+                        .on_click(cx.listener(move |this, event, window, cx| this.click_unnamed_face(id, event, window, cx)))
                 };
                 let choice = div().flex().gap_1();
                 let choice = match face.likely.clone() {

@@ -68,9 +68,30 @@ impl Gallery {
         // Même sans réexamen, les inconnus qui ressemblent à la personne nommée restent à lui rattacher.
         let now = Instant::now();
         self.people.corrected = Some((self.people.corrected.map_or(now, |(first, _)| first), now));
-        if self.reviews_awaited() {
-            self.tell(format!("Correction notée. {FOLLOWING}"));
-        }
+        self.people.followed = false;
+        let following = self.following_said();
+        self.tell_corrected(format!("Correction notée.{following}"));
+    }
+
+    /// Annule la dernière correction de visages, d'où qu'elle vienne.
+    pub(super) fn undo_correction(&mut self, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        Self::background(cx, move || library.undo_correction(), |this, undone, cx| {
+            match undone {
+                Err(err) => this.report("L'annulation", &err),
+                Ok(None) => this.tell("Aucune correction de visage à annuler.".into()),
+                Ok(Some(faces)) if faces.is_empty() => {
+                    this.tell("Cette correction ne peut plus être annulée : les visages de ces photos ont été relus depuis.".into());
+                }
+                Ok(Some(faces)) => {
+                    let moved = if this.people.followed { " Les visages semblables déjà déplacés restent où ils sont." } else { "" };
+                    this.tell(format!("Correction annulée.{moved}"));
+                    this.reload_face_screen(faces, cx);
+                }
+            }
+            this.find_lookalikes();
+            this.faces_changed(cx);
+        });
     }
 
     /// Fait `work` en arrière-plan, puis recharge les visages ; `what` nomme le geste s'il échoue.
@@ -81,13 +102,15 @@ impl Gallery {
         cx: &mut Context<Self>,
     ) {
         let library = self.library.clone();
-        Self::background(cx, move || work(&library), move |this, done, cx| {
-            match done {
-                Ok(()) => this.face_corrected(),
-                Err(err) => this.report(what, &err),
-            }
-            this.faces_changed(cx);
-        });
+        Self::background(cx, move || work(&library), move |this, done, cx| this.faces_corrected(what, done, cx));
+    }
+
+    fn faces_corrected(&mut self, what: &'static str, done: anyhow::Result<()>, cx: &mut Context<Self>) {
+        match done {
+            Ok(()) => self.face_corrected(),
+            Err(err) => self.report(what, &err),
+        }
+        self.faces_changed(cx);
     }
 
     /// Lance le réexamen une fois les corrections calmées, et annonce ceux qui sont finis.
@@ -109,8 +132,10 @@ impl Gallery {
         }
         let reviewed = self.library.take_reviewed();
         if !reviewed.is_empty() {
+            self.people.followed = true;
             self.tell(reviewed.iter().map(review_said).collect::<Vec<_>>().join(" "));
             self.find_lookalikes();
+            self.refresh_checked_faces(cx);
             self.faces_changed(cx);
         }
     }
@@ -223,14 +248,13 @@ impl Gallery {
     /// « Ce n'est pas cette personne » : la photo quitte ses résultats.
     pub(super) fn not_on_photo(&mut self, media: crate::domain::MediaId, cx: &mut Context<Self>) {
         let Some((person, name)) = self.filtered_person().map(|person| (person.id, person.name.clone())) else { return };
-        match self.catalog.detach_person(media, person) {
+        match self.library.detach_person(media, person) {
             Err(err) => self.report("Le retrait", &err),
             Ok(()) => {
                 let name = name.unwrap_or_else(|| "cette personne".to_string());
+                self.people.followed = false;
                 let following = self.following_said();
-                self.tell(format!(
-                    "Photo retirée de {name} ; le fichier n'est pas touché.{following} Pour revenir en arrière : ouvrez la photo, cliquez sur le visage et redonnez-lui son nom."
-                ));
+                self.tell_corrected(format!("Photo retirée de {name} ; le fichier n'est pas touché.{following}"));
             }
         }
         if let Some(results) = &mut self.search.results {
@@ -260,7 +284,7 @@ impl Gallery {
                     this.face_corrected();
                     let following = this.following_said();
                     let given = if count > 1 { "rendus" } else { "rendu" };
-                    this.tell(format!("{} {given} à {said}.{following}", super::words::count(count, "visage")));
+                    this.tell_corrected(format!("{} {given} à {said}.{following}", super::words::count(count, "visage")));
                 }
             }
             this.reload(cx);

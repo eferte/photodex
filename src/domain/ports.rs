@@ -1,7 +1,7 @@
 //! Ports : ce dont le cœur a besoin, implémenté par les adaptateurs.
 
 use super::cutout::{Click, Mask};
-use super::faces::{Candidate, KnownFace, Placed, Review};
+use super::faces::{Candidate, FaceState, KnownFace, Placed, Review};
 use super::parallax::DepthMap;
 use super::portraits::{Expression, Portrait};
 use super::{
@@ -48,7 +48,7 @@ pub trait Catalog {
     /// Empreintes des visages pas encore rattachés à une personne.
     fn unassigned_faces(&self) -> Result<Vec<(FaceId, KnownFace)>>;
     /// Empreintes des visages déjà rattachés, avec ou sans ceux des personnes
-    /// mises à la corbeille.
+    /// mises à la corbeille ; les visages mis de côté n'y sont pas.
     fn assigned_faces(&self, with_trashed: bool) -> Result<Vec<(PersonId, KnownFace)>>;
     /// Ménage après indexation : retire les personnes qui n'ont plus aucun
     /// visage et les traces des analyseurs qui n'existent plus (`analyzers`
@@ -90,13 +90,14 @@ pub trait Catalog {
     /// Empreinte du visage `face` et média où il figure.
     fn face_print(&self, face: FaceId) -> Result<Option<KnownFace>>;
     /// Visage déjà connu sur ce média à l'endroit de `bounds`, même si sa
-    /// personne est à la corbeille.
-    fn face_at(&self, media: MediaId, bounds: [f32; 4]) -> Result<Option<FaceId>>;
+    /// personne est écartée. Un cadre pris dans celui de quelqu'un qui porte
+    /// un autre prénom que `name` est un autre visage.
+    fn face_at(&self, media: MediaId, bounds: [f32; 4], name: &str) -> Result<Option<FaceId>>;
     /// Dit que ce visage n'est pas la personne à laquelle il est rattaché : il
     /// redevient celui d'un inconnu, et cette personne sera réexaminée.
     fn detach_face(&mut self, face: FaceId) -> Result<()>;
-    /// Retire le cadre de `face` : il devient un inconnu à la corbeille, donc
-    /// sans cadre, et le reste après une nouvelle analyse de la photo.
+    /// Retire le cadre de `face` : il n'est plus à personne, et le reste après
+    /// une nouvelle analyse de la photo.
     fn discard_face(&mut self, face: FaceId) -> Result<()>;
     /// Visages de `person` sur ces médias.
     fn person_faces_on(&self, person: PersonId, media: &[MediaId]) -> Result<Vec<FaceId>>;
@@ -119,10 +120,19 @@ pub trait Catalog {
     fn give_face(&mut self, face: FaceId, name: &str) -> Result<()>;
     /// Visages que l'utilisateur a retirés, chacun avec la personne d'où il l'a retiré.
     fn refusals(&self) -> Result<HashSet<(FaceId, PersonId)>>;
-    /// Visages de `person`, confirmés ou non par l'utilisateur.
+    /// Où en sont ces visages, avant un geste qu'on pourra annuler ; avec
+    /// `group`, un visage d'une personne sans prénom amène toute sa personne.
+    fn face_states(&self, faces: &[FaceId], group: bool) -> Result<Vec<FaceState>>;
+    /// Remet ces visages où ils en étaient ; rend ceux qui existent encore.
+    fn restore_faces(&mut self, states: &[FaceState]) -> Result<Vec<FaceId>>;
+    /// Visages de `person` sur les photos présentes, confirmés ou non par l'utilisateur.
     fn person_faces(&self, person: PersonId) -> Result<Vec<Placed>>;
-    /// Dit que ces visages sont bien ceux de leur personne : des exemples sûrs.
-    fn confirm_faces(&mut self, faces: &[FaceId]) -> Result<()>;
+    /// Dit que ces visages sont bien ceux de `person` : des exemples sûrs.
+    /// Ceux qui l'ont quittée entre-temps restent tels quels.
+    fn confirm_faces(&mut self, person: PersonId, faces: &[FaceId]) -> Result<()>;
+    /// Met de côté ces visages de `person` : l'utilisateur ne sait pas les
+    /// reconnaître. Ils restent à elle, sans servir d'exemple.
+    fn set_faces_aside(&mut self, person: PersonId, faces: &[FaceId]) -> Result<()>;
     /// Visages que l'utilisateur a retirés d'une personne, avec celle-ci.
     fn refused_faces(&self) -> Result<Vec<(PersonId, KnownFace)>>;
     /// Dit que `other` n'est pas `person` : chacun de ses visages devient un

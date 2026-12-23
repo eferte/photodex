@@ -126,6 +126,8 @@ pub struct Library {
     merge_due: AtomicBool,
     /// Réexamens terminés, pas encore annoncés.
     reviewed: Mutex<Vec<Reviewed>>,
+    /// Où en étaient les visages avant chaque correction, la dernière en fin.
+    corrections: Mutex<Vec<Vec<crate::domain::faces::FaceState>>>,
 }
 
 impl Library {
@@ -155,6 +157,7 @@ impl Library {
             review_due: AtomicBool::new(false),
             merge_due: AtomicBool::new(false),
             reviewed: Mutex::new(Vec::new()),
+            corrections: Mutex::new(Vec::new()),
         })
     }
 
@@ -1193,6 +1196,40 @@ mod tests {
         catalog.review_corrected().unwrap();
         library.review().unwrap();
         assert!(library.take_reviewed().is_empty());
+        std::fs::remove_file(index).ok();
+    }
+
+    #[test]
+    fn a_checked_page_spares_the_faces_gone_elsewhere_and_can_be_undone() {
+        let (library, _, index) = library("page", Fake::default());
+        let mut catalog = library.catalog().unwrap();
+        let paulette = catalog.create_person().unwrap();
+        let faces: Vec<_> = [0.0, 0.2, 0.4, 0.6, 0.8]
+            .into_iter()
+            .map(|x| {
+                let face = crate::domain::Face { bounds: [x, 0.0, 0.1, 0.1], embedding: vec![1.0, 0.0], crop: vec![] };
+                let id = catalog.add_face(1, &face).unwrap();
+                catalog.assign_faces(&[(id, paulette)]).unwrap();
+                id
+            })
+            .collect();
+        catalog.name_person(paulette, "Paulette").unwrap();
+        let zoe = catalog.create_person().unwrap();
+        catalog.name_person(zoe, "Zoé").unwrap();
+        // Pendant que la page est à l'écran, deux de ses visages partent chez Zoé.
+        catalog.assign_faces(&[(faces[2], zoe), (faces[3], zoe)]).unwrap();
+
+        library.check_faces(paulette, &[faces[0], faces[2]], &[faces[1], faces[3]], &[faces[4]]).unwrap();
+        let of = |person| -> Vec<(i64, bool)> { catalog.person_faces(person).unwrap().into_iter().map(|placed| (placed.id, placed.confirmed)).collect() };
+        assert_eq!(of(paulette), [(faces[0], true), (faces[4], false)]);
+        let left = library.faces_to_check(paulette).unwrap();
+        assert_eq!((left.waiting.len(), left.aside, left.confirmed), (0, vec![(faces[4], 1)], 1));
+        assert_eq!(of(zoe), [(faces[2], false), (faces[3], false)]);
+
+        assert_eq!(library.undo_correction().unwrap(), Some(vec![faces[0], faces[1], faces[4]]));
+        assert_eq!(of(paulette), [(faces[0], false), (faces[1], false), (faces[4], false)]);
+        assert_eq!(library.faces_to_check(paulette).unwrap().waiting.len(), 3);
+        assert_eq!(library.undo_correction().unwrap(), None);
         std::fs::remove_file(index).ok();
     }
 
