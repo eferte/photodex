@@ -76,7 +76,7 @@ pub fn shrunk(picture: &Picture, side: u32) -> Vec<Rgb> {
             let (x0, x1) = (x * w / side, ((x + 1) * w / side).max(x * w / side + 1).min(w));
             let mut sum = [0u32; 3];
             for row in y0..y1 {
-                for point in picture.rgba[(row * w + x0) * 4..(row * w + x1) * 4].chunks_exact(4) {
+                for point in picture.rgba[(row * w + x0) * 4..(row * w + x1) * 4].as_chunks::<4>().0 {
                     (0..3).for_each(|c| sum[c] += point[c] as u32);
                 }
             }

@@ -345,10 +345,10 @@ fn arrivals(moves: &[(FaceId, PersonId)], names: &HashMap<PersonId, String>) -> 
 
 /// Rattache chaque nouveau visage à la personne qui lui ressemble le plus, ou
 /// crée une nouvelle personne.
-pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
+pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<bool> {
     let unassigned = catalog.unassigned_faces()?;
     if unassigned.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // Corbeille comprise : un nouveau visage d'une personne écartée la rejoint
     // au lieu d'être proposé à nouveau.
@@ -362,7 +362,8 @@ pub(super) fn group_faces(catalog: &mut dyn Catalog) -> Result<()> {
         groups.add(person, face);
         assignments.push((id, person));
     }
-    catalog.assign_faces(&assignments)
+    catalog.assign_faces(&assignments)?;
+    Ok(true)
 }
 
 /// Choisit la vignette des personnes qui en attendent une.

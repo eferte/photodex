@@ -511,6 +511,9 @@ impl Gallery {
 
     /// Photo suivante du diaporama, où rien n'est retouché.
     fn step_slide(&mut self, cx: &mut Context<Self>) {
+        if self.question.is_some() || self.chooser.is_some() {
+            return;
+        }
         let position = self.viewer.current.and_then(|current| self.ids.iter().position(|&id| id == current));
         if let Some(&next) = position.and_then(|position| self.ids.get(position + 1)) {
             self.show(Some(next), cx);

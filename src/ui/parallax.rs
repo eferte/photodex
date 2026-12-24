@@ -152,7 +152,7 @@ impl Gallery {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     format!("Page enregistrée à côté de la photo : {name}")
                 }
-                Err(err) => super::words::said(&err),
+                Err(err) => super::words::said(err),
             };
             if let Some(parallax) = this.viewer.parallax_mut() {
                 parallax.note = Some(note);

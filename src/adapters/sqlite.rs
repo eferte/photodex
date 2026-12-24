@@ -126,10 +126,21 @@ pub struct SqliteCatalog {
 
 impl SqliteCatalog {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        // Une transaction qui lit puis écrit attend son tour au lieu d'échouer sur « database is locked ».
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch(SCHEMA)?;
-        migrate(&conn)?;
+        // Une fois par base et par lancement : la migration prend le verrou
+        // d'écriture, qu'une indexation en cours ferait attendre.
+        static READY: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+        let mut ready = READY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+        let created = conn.prepare("SELECT 1 FROM sqlite_master WHERE name = 'media'")?.exists([])?;
+        if !created || !ready.iter().any(|known| known == path) {
+            conn.execute_batch(SCHEMA)?;
+            migrate(&conn)?;
+            ready.push(path.to_path_buf());
+        }
         Ok(Self { conn })
     }
 }
@@ -244,7 +255,7 @@ fn forget_orphans(conn: &Connection) -> rusqlite::Result<()> {
          UPDATE faces SET followed_to = NULL WHERE followed_to NOT IN (SELECT id FROM persons);
          UPDATE faces SET kept_by = NULL WHERE kept_by NOT IN (SELECT id FROM persons);
          DELETE FROM face_expressions WHERE face_id NOT IN (SELECT id FROM faces);
-         DELETE FROM sent_media WHERE person_id NOT IN (SELECT id FROM persons);",
+         DELETE FROM sent_media WHERE person_id NOT IN (SELECT id FROM persons) OR media_id NOT IN (SELECT id FROM media);",
     )
 }
 
@@ -1073,9 +1084,9 @@ impl Catalog for SqliteCatalog {
         for state in &mut states {
             state.refusals = refusals.query_map([state.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             let Some(person) = state.person.filter(|_| state.name.is_none()) else { continue };
-            if !besides.contains_key(&person) {
+            if let std::collections::hash_map::Entry::Vacant(e) = besides.entry(person) {
                 let ids = others.query_map([person], |r| r.get(0))?.collect::<rusqlite::Result<Vec<FaceId>>>()?;
-                besides.insert(person, ids.into_iter().find(|id| !seen.contains(id)));
+                e.insert(ids.into_iter().find(|id| !seen.contains(id)));
             }
             state.beside = besides[&person];
         }

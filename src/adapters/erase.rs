@@ -48,7 +48,7 @@ impl Inpainter for MiGan {
         // On ne reprend du modèle que la zone effacée : le reste de la photo
         // n'est pas touché.
         let mut rgba = picture.rgba.clone();
-        for (i, pixel) in rgba.chunks_exact_mut(4).enumerate().filter(|(i, _)| hole[*i]) {
+        for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate().filter(|(i, _)| hole[*i]) {
             for c in 0..3 {
                 pixel[c] = filled[c * plane + i];
             }

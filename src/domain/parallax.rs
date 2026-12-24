@@ -102,7 +102,7 @@ pub fn shift(picture: &Picture, depth: &DepthMap, dx: f32, dy: f32) -> Picture {
     }
     rgba.par_chunks_exact_mut(w * 4).enumerate().for_each(|(y, line)| {
         let v = ((y as f32 + 0.5) / h as f32 - 0.5) * ZOOM + 0.5;
-        for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let u = ((x as f32 + 0.5) / w as f32 - 0.5) * ZOOM + 0.5;
             // Deux passes : la profondeur relue au point d'arrivée limite l'étirement.
             let first = depth.at(u, v) - FOCUS;

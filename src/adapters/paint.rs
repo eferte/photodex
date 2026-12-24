@@ -35,8 +35,8 @@ pub struct SdCli {
 impl SdCli {
     /// `engines_dirs` : dossiers où chercher le moteur, par ordre de préférence.
     pub fn new(models_dir: &Path, engines_dirs: &[PathBuf]) -> Self {
-        let candidates = engines_dirs.iter().map(|dir| dir.join(ENGINE));
-        let engine = candidates.clone().find(|path| path.is_file()).or_else(|| candidates.last()).unwrap_or_default();
+        let mut candidates = engines_dirs.iter().map(|dir| dir.join(ENGINE));
+        let engine = candidates.clone().find(|path| path.is_file()).or_else(|| candidates.next_back()).unwrap_or_default();
         Self { models_dir: models_dir.to_path_buf(), engine }
     }
 

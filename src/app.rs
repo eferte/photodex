@@ -136,6 +136,8 @@ pub struct Library {
     /// Un visage vient d'être nommé : les groupes d'inconnus qui ressemblent
     /// nettement à sa personne la rejoindront au prochain réexamen.
     merge_due: AtomicBool,
+    /// De nouveaux visages ont rejoint des personnes depuis le dernier réexamen.
+    grouped: AtomicBool,
     /// Réexamens terminés, pas encore annoncés.
     reviewed: Mutex<Vec<Reviewed>>,
     /// Départs qui attendent l'accord de l'utilisateur.
@@ -170,6 +172,7 @@ impl Library {
             counts: Counts::default(),
             review_due: AtomicBool::new(false),
             merge_due: AtomicBool::new(false),
+            grouped: AtomicBool::new(false),
             reviewed: Mutex::new(Vec::new()),
             departures: Mutex::new(Vec::new()),
             corrections: Mutex::new(Vec::new()),
@@ -583,6 +586,7 @@ impl Library {
         self.catalog()?.reset_faces()?;
         self.reviewed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.departures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.corrections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.refresh();
         Ok(())
     }
@@ -829,10 +833,12 @@ impl Library {
         for analyzer in on_thumbnails {
             self.run_on_thumbnails(catalog.as_mut(), analyzer)?;
         }
-        group_faces(catalog.as_mut())?;
+        self.grouped.fetch_or(group_faces(catalog.as_mut())?, Relaxed);
         merge_lookalikes(catalog.as_mut())?;
         // Les nouveaux visages des personnes déjà corrigées suivent la même règle.
-        catalog.review_corrected()?;
+        if self.grouped.swap(false, Relaxed) {
+            catalog.review_corrected()?;
+        }
         self.review_waiting(catalog.as_mut())?;
         choose_covers(catalog.as_mut())?;
         let in_service: Vec<&str> = self.readers.analyzers.iter().map(|analyzer| analyzer.name()).collect();
@@ -902,7 +908,7 @@ impl Library {
             self.counts.done.fetch_add(batch.len(), Relaxed);
             // Les personnes apparaissent au fil de l'indexation, pas seulement à la fin.
             if n % GROUP_EVERY == GROUP_EVERY - 1 {
-                group_faces(catalog)?;
+                self.grouped.fetch_or(group_faces(catalog)?, Relaxed);
                 choose_covers(catalog)?;
             }
             if self.review_due.load(Relaxed) {

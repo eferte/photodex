@@ -183,6 +183,11 @@ fn beside_exe(names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(|name| dir.join(name)).filter(|path| path.is_dir()).collect()
 }
 
+/// Un dossier donné en relatif vaut pour le dossier courant de ce lancement seulement.
+fn absolute(path: &String) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
 /// Lancé depuis un terminal, l'exe sans console écrit dans celle du terminal :
 /// les commandes comme `--index` y affichent leurs résultats.
 #[cfg(windows)]
@@ -249,7 +254,7 @@ fn main() {
             return;
         }
         Some("--index") => {
-            let roots = args[1..].iter().map(PathBuf::from).collect();
+            let roots = args[1..].iter().map(absolute).collect();
             return report(
                 library.fetch_base_models_blocking().and_then(|()| library.index_blocking(roots)),
             );
@@ -316,7 +321,7 @@ fn main() {
     }
     // `photodex <dossier>...` ajoute des dossiers dès le lancement.
     if !args.is_empty() {
-        library.add_roots(args.iter().map(PathBuf::from).collect());
+        library.add_roots(args.iter().map(absolute).collect());
     }
 
     // Mesure du poste à part, pour ne pas retarder l'ouverture de la fenêtre.

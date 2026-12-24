@@ -87,10 +87,13 @@ pub fn copies(
     for (key, (id, path, _)) in printed {
         groups.entry(key).or_default().push((*id, path.clone()));
     }
-    let mut groups: Vec<Vec<(MediaId, PathBuf)>> = groups.into_values().filter(|group| group.len() > 1).collect();
+    let mut groups: Vec<Vec<(MediaId, PathBuf)>> = groups.into_values().collect();
     for group in &mut groups {
         group.sort_by_key(|(_, path)| (path.components().count(), path.as_os_str().len(), path.clone()));
+        // Un même fichier listé deux fois (dossiers imbriqués) est un seul exemplaire.
+        group.dedup_by(|a, b| a.1 == b.1);
     }
+    groups.retain(|group| group.len() > 1);
     groups.sort_by(|a, b| a[0].1.cmp(&b[0].1));
     groups
 }
@@ -151,6 +154,9 @@ mod tests {
             file(5, "/photos/c.jpg", 20),
             file(6, "/photos/d.jpg", 30),
             file(7, "/photos/copie/d.jpg", 30),
+            // Le même fichier, listé par deux dossiers imbriqués.
+            file(8, "/photos/e.jpg", 40),
+            file(9, "/photos/e.jpg", 40),
         ];
         let fingerprint = |path: &Path| {
             let name = path.file_name()?.to_str()?.as_bytes()[0];

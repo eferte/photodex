@@ -92,7 +92,7 @@ impl Gallery {
                         path.file_name().unwrap_or_default().to_string_lossy()
                     )
                 }
-                Err(err) => super::words::said(&err),
+                Err(err) => super::words::said(err),
             });
             cx.notify();
         });

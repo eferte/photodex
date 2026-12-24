@@ -148,7 +148,6 @@ pub struct Person {
     pub cover: FaceId,
 }
 
-/// Secondes Unix -> 'YYYY-MM-DD HH:MM:SS' (UTC).
 /// Dossiers à parcourir pour `asked` : un dossier déjà dans un dossier connu
 /// est remplacé par celui-ci, sinon ses photos seraient listées deux fois.
 pub fn roots_to_scan(asked: Vec<PathBuf>, known: &[PathBuf]) -> Vec<PathBuf> {
@@ -172,6 +171,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     is_within(a, b) && is_within(b, a)
 }
 
+/// Secondes Unix -> 'YYYY-MM-DD HH:MM:SS' (UTC).
 pub fn format_timestamp(secs: i64) -> String {
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Algorithme « civil_from_days » de Howard Hinnant.
@@ -204,9 +204,10 @@ mod tests {
 
     #[test]
     fn a_folder_inside_a_known_one_is_not_listed_twice() {
-        let known = [PathBuf::from(r"C:\Users\a\Pictures")];
-        let asked = [r"C:\Users\a\Pictures\NEF", r"c:\users\a\pictures", r"D:\Photos"].map(PathBuf::from).to_vec();
-        assert_eq!(roots_to_scan(asked, &known), [r"C:\Users\a\Pictures", r"D:\Photos"].map(PathBuf::from));
+        let path = |text: &str| text.split('/').collect::<PathBuf>();
+        let known = [path("Users/a/Pictures")];
+        let asked = ["Users/a/Pictures/NEF", "users/a/pictures", "Disque/Photos"].map(path).to_vec();
+        assert_eq!(roots_to_scan(asked, &known), ["Users/a/Pictures", "Disque/Photos"].map(path));
     }
 
     #[test]

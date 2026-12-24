@@ -113,7 +113,7 @@ impl Gallery {
                     this.reload_face_screen(faces, cx);
                 }
             }
-            this.find_lookalikes();
+            this.find_lookalikes(cx);
             this.faces_changed(cx);
         });
     }
@@ -159,7 +159,7 @@ impl Gallery {
         if !reviewed.is_empty() {
             self.people.followed = true;
             self.tell(reviewed.iter().map(review_said).collect::<Vec<_>>().join(" "));
-            self.find_lookalikes();
+            self.find_lookalikes(cx);
             self.refresh_checked_faces(cx);
             self.faces_changed(cx);
         }
@@ -201,7 +201,7 @@ impl Gallery {
                 Ok(_) if !leave => this.tell("Ces visages restent où ils sont.".into()),
                 Ok(moved) => this.tell_corrected(format!("{}.", super::words::count(moved, "visage déplacé"))),
             }
-            this.find_lookalikes();
+            this.find_lookalikes(cx);
             this.refresh_checked_faces(cx);
             this.refresh_unnamed_faces(cx);
             this.faces_changed(cx);
@@ -223,6 +223,10 @@ impl Gallery {
             self.search.results = None;
         }
         self.uncover_grid(cx);
+        if self.people.selected != selected {
+            self.picks.picked.clear();
+            self.picks.anchor = None;
+        }
         self.people.selected = selected;
         self.people.name.text = self
             .people
@@ -231,7 +235,7 @@ impl Gallery {
             .find(|person| Some(person.id) == self.people.selected)
             .and_then(|person| person.name.clone())
             .unwrap_or_default();
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         self.reload(cx);
     }
 
@@ -247,12 +251,16 @@ impl Gallery {
     }
 
     /// Cherche les groupes qui ressemblent à la personne sélectionnée.
-    fn find_lookalikes(&mut self) {
-        self.people.lookalikes = self
-            .people
-            .selected
-            .and_then(|person| self.library.similar_people(person).ok())
-            .unwrap_or_default();
+    fn find_lookalikes(&mut self, cx: &mut Context<Self>) {
+        self.people.lookalikes.clear();
+        let Some(person) = self.people.selected else { return };
+        let library = self.library.clone();
+        Self::background(cx, move || library.similar_people(person), move |this, similar, cx| {
+            if this.people.selected == Some(person) {
+                this.people.lookalikes = similar.unwrap_or_default();
+                cx.notify();
+            }
+        });
     }
 
     /// Confirme que `other` est la personne sélectionnée : les deux groupes fusionnent.
@@ -262,7 +270,7 @@ impl Gallery {
             self.report("La fusion", &err);
         }
         self.reviews_awaited();
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         self.reload(cx);
     }
 
@@ -280,7 +288,7 @@ impl Gallery {
                 self.tell(format!("C'est noté : {said}.{following} Pour revenir en arrière : {undo}."));
             }
         }
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         cx.notify();
     }
 
@@ -297,7 +305,7 @@ impl Gallery {
             self.uncover_grid(cx);
             self.people.selected = None;
         }
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         self.reload(cx);
     }
 
@@ -376,7 +384,7 @@ impl Gallery {
             Err(err) => self.report("L'annulation", &err),
         }
         self.people.name.text.clear();
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         self.reload(cx);
     }
 
@@ -448,7 +456,7 @@ impl Gallery {
             Err(err) => self.report("L'enregistrement du nom", &err),
         }
         self.reviews_awaited();
-        self.find_lookalikes();
+        self.find_lookalikes(cx);
         self.reload(cx);
     }
 

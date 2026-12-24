@@ -79,7 +79,7 @@ impl Stylizer for Stylizers {
                 let outputs = run(session, "input_image:0", vec![side, side, 3], input)?;
                 let (_, out) = outputs["output_image:0"].try_extract_tensor::<u8>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane * 3, "sortie inattendue du modèle");
-                for (pixel, bgr) in rgba.chunks_exact_mut(4).zip(out.chunks_exact(3)) {
+                for (pixel, bgr) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(out.chunks_exact(3)) {
                     pixel[..3].copy_from_slice(&[bgr[2], bgr[1], bgr[0]]);
                 }
             }
@@ -88,7 +88,7 @@ impl Stylizer for Stylizers {
                 let outputs = run(session, "input_image", vec![1, 3, side, side], input)?;
                 let (_, out) = outputs["output_image"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane * 3, "sortie inattendue du modèle");
-                for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+                for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     for c in 0..3 {
                         pixel[c] = ((out[c * plane + i] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
                     }
@@ -99,7 +99,7 @@ impl Stylizer for Stylizers {
                 let outputs = run(session, "image", vec![1, 3, side, side], input)?;
                 let (_, out) = outputs["lines"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
                 ensure!(out.len() == plane, "sortie inattendue du modèle");
-                for (pixel, line) in rgba.chunks_exact_mut(4).zip(out) {
+                for (pixel, line) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(out) {
                     pixel[..3].fill((line * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
             }

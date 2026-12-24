@@ -127,7 +127,7 @@ fn compose(picture: &Picture, mask: &Mask, paint: impl Fn([u8; 4], f32, usize, u
     if w > 0 && h > 0 && !mask.values.is_empty() {
         rgba.par_chunks_exact_mut(w * 4).enumerate().for_each(|(y, line)| {
             let v = (y as f32 + 0.5) / h as f32;
-            for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+            for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let alpha = mask.at((x as f32 + 0.5) / w as f32, v);
                 let colour = [pixel[0], pixel[1], pixel[2], pixel[3]];
                 pixel.copy_from_slice(&paint(colour, alpha, x, y));
@@ -153,9 +153,7 @@ fn bled(picture: &Picture, alpha: &[f32]) -> Vec<[f32; 3]> {
     let mut known: Vec<bool> = alpha.iter().map(|a| *a >= SOLID).collect();
     let neighbours = |i: usize| {
         let (x, y) = ((i % w) as isize, (i / w) as isize);
-        (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter_map(move |(x, y)| {
-            (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize)
-        })
+        (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|&(x, y)| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).map(|(x, y)| y as usize * w + x as usize)
     };
     // Bordure à traiter, couronne après couronne en partant du sujet franc.
     let mut waiting: Vec<usize> = (0..w * h).filter(|&i| !known[i] && alpha[i] > 0.0).collect();
