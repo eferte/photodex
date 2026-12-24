@@ -355,7 +355,13 @@ fn main() {
     let measured = library.clone();
     std::thread::spawn(move || measured.set_machine(adapters::machine::measure()));
     gpui_platform::application().with_assets(ui::Assets).run(move |cx: &mut App| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            let asked = cx.windows().first().and_then(|window| window.downcast::<ui::Gallery>());
+            let free = asked.is_none_or(|window| window.update(cx, |gallery, window, cx| gallery.may_close(window, cx)).unwrap_or(true));
+            if free {
+                cx.quit();
+            }
+        });
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus([Menu::new("Photodex").items([MenuItem::action("Quitter", Quit)])]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();

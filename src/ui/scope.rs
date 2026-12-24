@@ -347,9 +347,9 @@ impl Gallery {
             Scope::Bursts => {
                 let groups = self.ids.iter().filter(|id| self.marks.get(id).is_some_and(|mark| mark.best)).count();
                 format!(
-                    "{}, {}. La médaille marque la plus nette de chaque rafale.",
+                    "{}, {} en trop. La médaille marque la plus nette de chaque rafale.",
                     super::words::count(groups, "rafale"),
-                    format!("{} en trop", super::words::count(self.ids.len().saturating_sub(groups), "photo"))
+                    super::words::count(self.ids.len().saturating_sub(groups), "photo")
                 )
             }
             Scope::Copies if self.ids.is_empty() => "Aucune copie : chaque fichier n'existe qu'une fois.".to_string(),

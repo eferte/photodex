@@ -161,6 +161,23 @@ pub fn roots_to_scan(asked: Vec<PathBuf>, known: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
+/// Dossiers de `roots` contenus dans un autre : le dossier contenu, celui qui
+/// le contient (le plus large) et le chemin qui mène de l'un à l'autre,
+/// séparateur final compris.
+pub fn nested(roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf, String)> {
+    let holder = |child: &PathBuf| {
+        roots.iter().filter(|parent| is_within(child, parent) && !same_path(child, parent)).min_by_key(|parent| parent.components().count())
+    };
+    roots
+        .iter()
+        .filter_map(|child| {
+            let parent = holder(child)?;
+            let between: PathBuf = child.components().skip(parent.components().count()).collect();
+            Some((child.clone(), parent.clone(), format!("{}{}", between.display(), std::path::MAIN_SEPARATOR)))
+        })
+        .collect()
+}
+
 /// Comparaison sans tenir compte de la casse, comme le système de fichiers de Windows.
 fn is_within(path: &Path, root: &Path) -> bool {
     let lower = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
@@ -208,6 +225,18 @@ mod tests {
         let known = [path("Users/a/Pictures")];
         let asked = ["Users/a/Pictures/NEF", "users/a/pictures", "Disque/Photos"].map(path).to_vec();
         assert_eq!(roots_to_scan(asked, &known), ["Users/a/Pictures", "Disque/Photos"].map(path));
+    }
+
+    #[test]
+    fn a_folder_holding_known_ones_takes_them_in() {
+        let path = |text: &str| text.split('/').collect::<PathBuf>();
+        let roots = ["Photos/2024/Mer", "Photos", "photos/2024", "Disque"].map(path);
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected = [
+            (path("Photos/2024/Mer"), path("Photos"), format!("2024{sep}Mer{sep}")),
+            (path("photos/2024"), path("Photos"), format!("2024{sep}")),
+        ];
+        assert_eq!(nested(&roots), expected);
     }
 
     #[test]

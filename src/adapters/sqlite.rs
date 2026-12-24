@@ -540,6 +540,16 @@ impl Catalog for SqliteCatalog {
         Ok(tx.commit()?)
     }
 
+    fn adopt_root(&mut self, child: &Path, parent: &Path, prefix: &str) -> Result<()> {
+        let parent = self.root_id(parent)?;
+        // Un média déjà listé sous `parent` garde sa ligne : celle de `child` part avec lui.
+        self.conn.execute(
+            "UPDATE OR IGNORE media SET root_id = ?1, rel_path = ?2 || rel_path WHERE root_id = (SELECT id FROM roots WHERE path = ?3)",
+            params![parent, prefix, child.to_string_lossy()],
+        )?;
+        self.remove_root(child)
+    }
+
     fn forget_analysis(&mut self, analyzer: &str) -> Result<()> {
         self.conn.execute("DELETE FROM analysis WHERE analyzer = ?1", [analyzer])?;
         Ok(())
@@ -1542,6 +1552,25 @@ mod tests {
         };
         let (first, second) = (person(0.0), person(0.5));
         (catalog, first, second)
+    }
+
+    #[test]
+    fn a_folder_taken_in_keeps_its_people_and_loses_its_doubles() {
+        let (mut catalog, ..) = catalog();
+        catalog
+            .conn
+            .execute_batch(
+                "INSERT INTO roots(id, path) VALUES (2, '/');
+                 INSERT INTO media(id, root_id, rel_path, kind, size, mtime, taken_at)
+                 VALUES (2, 1, 'b.jpg', 0, 1, 1, '2024-01-01 00:00:00'), (3, 2, 'photos/b.jpg', 0, 1, 1, '2024-01-01 00:00:00');",
+            )
+            .unwrap();
+        catalog.adopt_root(Path::new("/photos"), Path::new("/"), "photos/").unwrap();
+        assert_eq!(catalog.roots().unwrap(), [PathBuf::from("/")]);
+        let ids: Vec<MediaId> = catalog.conn.prepare("SELECT id FROM media ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ids, [1, 3]);
+        assert_eq!(catalog.media_path(1).unwrap(), Path::new("/").join("photos/a.jpg"));
+        assert_eq!(catalog.mergeable_people().unwrap().len(), 2);
     }
 
     #[test]

@@ -20,6 +20,9 @@ pub trait Catalog {
     /// Retire un dossier de l'index, avec tout ce qui a été calculé pour ses
     /// médias. Les fichiers eux-mêmes ne sont pas touchés.
     fn remove_root(&mut self, path: &Path) -> Result<()>;
+    /// Range les médias du dossier `child` sous `parent`, qui le contient :
+    /// `prefix` mène de l'un à l'autre. `child` quitte la liste des dossiers.
+    fn adopt_root(&mut self, child: &Path, parent: &Path, prefix: &str) -> Result<()>;
     /// Oublie que l'analyseur est passé : ses résultats seront recalculés.
     fn forget_analysis(&mut self, analyzer: &str) -> Result<()>;
     /// Efface tous les visages, les personnes, leurs noms et les corrections ;

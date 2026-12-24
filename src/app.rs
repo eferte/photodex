@@ -651,11 +651,14 @@ impl Library {
         }
         // « à 2 ans » : seules restent les photos prises à cet âge.
         if let Some(asked) = age_asked {
-            let birth = people.iter().find_map(|person| catalog.birth(*person).ok().flatten()).context(
-                "pour chercher par âge, nommez une personne dont la date de naissance est connue (bandeau des personnes, « Date de naissance… »)",
-            )?;
+            let births: Vec<String> = people.iter().filter_map(|person| catalog.birth(*person).ok().flatten()).collect();
+            if births.is_empty() {
+                anyhow::bail!("pour chercher par âge, nommez une personne dont la date de naissance est connue (bandeau des personnes, « Date de naissance… »)");
+            }
             let dates: HashMap<MediaId, String> = catalog.shots()?.into_iter().map(|shot| (shot.id, shot.taken_at)).collect();
-            let aged = |id: &MediaId| dates.get(id).and_then(|at| age::months_old(&birth, at)).is_some_and(|months| asked.contains(&months));
+            let aged = |id: &MediaId| {
+                dates.get(id).is_some_and(|at| births.iter().any(|birth| age::months_old(birth, at).is_some_and(|months| asked.contains(&months))))
+            };
             featuring = Some(featuring.unwrap_or_default().into_iter().filter(aged).collect());
         }
         // Les photos où la description est écrite en toutes lettres (panneau,
@@ -815,10 +818,17 @@ impl Library {
         // Une seule indexation à la fois : les demandes suivantes attendent leur tour.
         let _turn = self.indexing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut catalog = self.catalog()?;
-        let roots = match roots {
-            Some(roots) => crate::domain::roots_to_scan(roots, &catalog.roots()?),
-            None => catalog.roots()?,
+        let known = catalog.roots()?;
+        let mut roots = match roots {
+            Some(roots) => crate::domain::roots_to_scan(roots, &known),
+            None => known.clone(),
         };
+        let mut all = known;
+        all.extend(roots.iter().filter(|root| !all.contains(root)).cloned().collect::<Vec<_>>());
+        for (child, parent, prefix) in crate::domain::nested(&all) {
+            catalog.adopt_root(&child, &parent, &prefix)?;
+            roots.retain(|root| *root != child);
+        }
         for root in &roots {
             self.sync_root(catalog.as_mut(), root)?;
         }

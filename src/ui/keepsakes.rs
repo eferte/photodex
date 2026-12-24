@@ -121,6 +121,9 @@ impl Keepsake {
                 if sent.skipped > 0 {
                     said.push_str(&format!(" {}.", super::words::count(sent.skipped, "fichier illisible")));
                 }
+                if let Some((left, why)) = &sent.stopped {
+                    said.push_str(&format!(" Envoi interrompu, {} : {why}.", super::words::count(*left, "photo restante")));
+                }
                 (said, folder.to_path_buf())
             }
         })

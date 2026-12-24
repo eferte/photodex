@@ -106,22 +106,19 @@ pub fn written(texts: &[(MediaId, String)], query: &str) -> Vec<MediaId> {
 /// requête est rendue telle quelle.
 pub fn split_people(query: &str, named: &[(PersonId, String)]) -> (Vec<PersonId>, String) {
     let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect()
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
     };
+    let plain = |words: &[String]| -> Vec<String> { words.iter().map(|word| folded(word)).collect() };
     let tokens = words(query);
+    let heard = plain(&tokens);
     let mut used = vec![false; tokens.len()];
     let mut people = Vec::new();
     for (id, name) in named {
-        let name = words(name);
-        if name.is_empty() || name.len() > tokens.len() {
+        let name = plain(&words(name));
+        if name.is_empty() || name.len() > heard.len() {
             continue;
         }
-        if let Some(start) = (0..=tokens.len() - name.len())
-            .find(|&start| tokens[start..start + name.len()] == name[..])
-        {
+        if let Some(start) = (0..=heard.len() - name.len()).find(|&start| heard[start..start + name.len()] == name[..]) {
             used[start..start + name.len()].fill(true);
             people.push(*id);
         }
@@ -170,6 +167,8 @@ mod tests {
         assert_eq!(split_people("paulette à la mer", &named), (vec![1], "à la mer".into()));
         assert_eq!(split_people("photos de Paul et Paulette", &named), (vec![1, 2], String::new()));
         assert_eq!(split_people("la montagne", &named), (vec![], "la montagne".into()));
+        let accented = [(3, "Zoé".to_string())];
+        assert_eq!(split_people("zoe à la mer", &accented), (vec![3], "à la mer".into()));
         // « Paulettine » n'est pas « Paulette ».
         assert_eq!(split_people("Paulettine", &named), (vec![], "Paulettine".into()));
     }

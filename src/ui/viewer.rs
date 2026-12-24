@@ -612,6 +612,9 @@ impl Gallery {
         if event.keystroke.key == "escape" && self.close_chooser(cx) {
             return;
         }
+        if self.chooser.is_some() {
+            return;
+        }
         let redo = modifiers.shift || event.keystroke.key == "y";
         if (modifiers.platform || modifiers.control) && matches!(event.keystroke.key.as_str(), "z" | "y") {
             // Pendant l'effet de parallaxe, il n'y a pas de retouche à annuler.

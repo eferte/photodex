@@ -102,6 +102,8 @@ pub struct Sent {
     pub already: usize,
     /// Illisibles, ou vidéos.
     pub skipped: usize,
+    /// Photos restées à envoyer quand la copie s'est arrêtée, et pourquoi.
+    pub stopped: Option<(usize, String)>,
 }
 
 /// `name` sans ce qu'un nom de fichier refuse sous Windows : `<>:"/\|?*`,
@@ -315,7 +317,11 @@ impl Library {
         sent.copied = copied.len();
         match failure {
             Some(err) if copied.is_empty() => Err(err),
-            _ => Ok(sent),
+            Some(err) => {
+                sent.stopped = Some((new.len() - copied.len() - sent.skipped, format!("{err:#}")));
+                Ok(sent)
+            }
+            None => Ok(sent),
         }
     }
 }

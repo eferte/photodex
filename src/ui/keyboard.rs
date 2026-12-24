@@ -32,6 +32,9 @@ impl Gallery {
 
     /// Tab et Maj+Tab : élément suivant ou précédent, partout dans la fenêtre.
     pub(super) fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.close_chooser(cx) {
+            return cx.stop_propagation();
+        }
         // Échap referme les réglages, où que soit le focus.
         if event.keystroke.key == "escape" && self.settings.is_some() {
             self.toggle_settings(window, cx);
@@ -81,7 +84,7 @@ impl Gallery {
     }
 
     pub(super) fn on_grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.grid_covered() {
+        if self.grid_covered() || self.chooser.is_some() {
             return;
         }
         let (columns, last) = (self.grid.layout.0.max(1), self.ids.len().saturating_sub(1));
@@ -168,6 +171,9 @@ impl Gallery {
     }
 
     pub(super) fn on_people_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chooser.is_some() {
+            return;
+        }
         let last = self.people.list.len().saturating_sub(1);
         let cursor = self.people.cursor;
         let target = match event.keystroke.key.as_str() {
