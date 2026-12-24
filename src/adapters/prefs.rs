@@ -56,16 +56,8 @@ impl FilePreferences {
 impl Preferences for FilePreferences {
     fn locations(&self) -> Locations {
         let index_dir = self.chosen(Self::key(Location::Index)).unwrap_or(self.data_dir.clone());
-        let models = self.chosen(Self::key(Location::Models)).unwrap_or_else(|| {
-            // Par défaut dans le dossier de données ; à défaut, les modèles
-            // livrés à côté de l'exécutable.
-            let own = self.data_dir.join("models");
-            let shipped = std::env::current_exe()
-                .ok()
-                .and_then(|exe| Some(exe.parent()?.join("models")))
-                .filter(|dir| dir.is_dir() && !own.is_dir());
-            shipped.unwrap_or(own)
-        });
+        // Les modèles livrés à côté de l'exécutable y sont copiés au lancement.
+        let models = self.chosen(Self::key(Location::Models)).unwrap_or_else(|| self.data_dir.join("models"));
         Locations { index: index_dir.join(INDEX_FILE), models }
     }
 

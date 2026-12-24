@@ -87,6 +87,8 @@ pub struct Gallery {
     /// Tri en cours de la grille, et place de chaque photo dans les rafales.
     scope: scope::Scope,
     marks: std::collections::HashMap<MediaId, scope::Mark>,
+    /// Rafales ou copies affichées, d'où viennent `marks`.
+    groups: Vec<Vec<MediaId>>,
     /// Chemin complet de chaque fichier, dans le tri des copies.
     paths: std::collections::HashMap<MediaId, gpui::SharedString>,
     favourites: HashSet<MediaId>,
@@ -274,6 +276,7 @@ impl Gallery {
             undo_offered: false,
             scope: scope::Scope::All,
             marks: Default::default(),
+            groups: Vec::new(),
             paths: Default::default(),
             favourites: HashSet::new(),
             dialog_scroll: gpui::ScrollHandle::new(),
@@ -382,6 +385,7 @@ impl Gallery {
         self.search.searching = !query.is_empty();
         self.scope = scope::Scope::All;
         self.marks.clear();
+        self.groups.clear();
         self.paths.clear();
         // Des coches sur des photos qu'on ne voit plus seraient un piège.
         self.picks.picked.clear();

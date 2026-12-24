@@ -225,6 +225,13 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("albums", "query")? {
         tx.execute_batch("ALTER TABLE albums ADD COLUMN query TEXT")?;
     }
+    // Fusion : la personne qui a absorbé, la naissance de l'absorbée, et si elle l'a donnée à l'autre.
+    if !has("merge_log", "kept")? {
+        tx.execute_batch(
+            "ALTER TABLE merge_log ADD COLUMN kept INTEGER; ALTER TABLE merge_log ADD COLUMN birth TEXT;
+             ALTER TABLE merge_log ADD COLUMN lent INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     // La liste des personnes se lit dans cet index, sans ouvrir chaque visage.
     tx.execute_batch("CREATE INDEX IF NOT EXISTS faces_listing ON faces(person_id, media_id, sharpness, manual)")?;
     Ok(tx.commit()?)
@@ -256,7 +263,31 @@ fn forget_orphans(conn: &Connection) -> rusqlite::Result<()> {
          UPDATE faces SET kept_by = NULL WHERE kept_by NOT IN (SELECT id FROM persons);
          DELETE FROM face_expressions WHERE face_id NOT IN (SELECT id FROM faces);
          DELETE FROM sent_media WHERE person_id NOT IN (SELECT id FROM persons) OR media_id NOT IN (SELECT id FROM media);",
-    )
+    )?;
+    let merged: Vec<String> = conn.prepare("SELECT faces FROM merge_log")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut gone = HashMap::new();
+    for face in merged.iter().flat_map(|faces| faces.split(',')).filter_map(|id| id.parse::<FaceId>().ok()) {
+        if !conn.prepare_cached("SELECT 1 FROM faces WHERE id = ?1")?.exists([face])? {
+            gone.insert(face, None);
+        }
+    }
+    renew_merged_faces(conn, &gone)
+}
+
+/// Les fusions annulables suivent les visages relus : `renewed` donne le nouvel
+/// identifiant de chaque ancien visage, `None` s'il a disparu.
+fn renew_merged_faces(conn: &Connection, renewed: &HashMap<FaceId, Option<FaceId>>) -> rusqlite::Result<()> {
+    let entries: Vec<(i64, String)> =
+        conn.prepare("SELECT id, faces FROM merge_log")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (entry, faces) in entries {
+        let ids: Vec<FaceId> = faces.split(',').filter_map(|id| id.parse().ok()).collect();
+        if !ids.iter().any(|id| renewed.contains_key(id)) {
+            continue;
+        }
+        let now: Vec<String> = ids.iter().filter_map(|id| renewed.get(id).copied().unwrap_or(Some(*id))).map(|id| id.to_string()).collect();
+        conn.execute("UPDATE merge_log SET faces = ?2 WHERE id = ?1", params![entry, now.join(",")])?;
+    }
+    Ok(())
 }
 
 /// Visages de `person`.
@@ -360,11 +391,12 @@ fn absorb(conn: &Connection, absorbed: PersonId, kept: PersonId, undoable: bool)
             [absorbed],
         )?;
         conn.execute(
-            "INSERT INTO merge_log(name, trashed, faces)
-             SELECT p.name, p.trashed, coalesce(group_concat(f.id), '')
+            "INSERT INTO merge_log(name, trashed, faces, kept, birth, lent)
+             SELECT p.name, p.trashed, coalesce(group_concat(f.id), ''), ?2, p.birth,
+                    p.birth IS NOT NULL AND (SELECT birth FROM persons WHERE id = ?2) IS NULL
              FROM persons p LEFT JOIN faces f ON f.person_id = p.id
              WHERE p.id = ?1 GROUP BY p.id",
-            [absorbed],
+            [absorbed, kept],
         )?;
     }
     conn.execute(
@@ -662,6 +694,9 @@ impl Catalog for SqliteCatalog {
                             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                             .collect::<rusqlite::Result<_>>()?;
                         tx.execute(&format!("DELETE FROM face_rejections WHERE face_id IN ({replaced})"), [id])?;
+                        tx.execute(&format!("DELETE FROM face_expressions WHERE face_id IN ({replaced})"), [id])?;
+                        let mut renewed: HashMap<FaceId, Option<FaceId>> =
+                            known.iter().map(|known| (known.id, None)).collect();
                         tx.execute("DELETE FROM faces WHERE media_id = ?1 AND manual = 0", [id])?;
                         for face in &faces {
                             if manual.iter().any(|known| same_spot(&known.bounds, &face.bounds, 0.3)) {
@@ -691,6 +726,9 @@ impl Catalog for SqliteCatalog {
                                 ],
                             )?;
                             let new = tx.last_insert_rowid();
+                            if let Some(known) = before {
+                                renewed.insert(known.id, Some(new));
+                            }
                             for (_, person, grouped) in refused.iter().filter(|(face, ..)| before.is_some_and(|known| known.id == *face)) {
                                 tx.execute(
                                     "INSERT OR IGNORE INTO face_rejections(face_id, person_id, grouped) VALUES (?1, ?2, ?3)",
@@ -698,6 +736,7 @@ impl Catalog for SqliteCatalog {
                                 )?;
                             }
                         }
+                        renew_merged_faces(&tx, &renewed)?;
                         faces.len()
                     }
                 };
@@ -815,14 +854,15 @@ impl Catalog for SqliteCatalog {
     fn undo_merge(&mut self) -> Result<Option<PersonId>> {
         use rusqlite::OptionalExtension;
         let tx = self.conn.transaction()?;
-        let last: Option<(i64, Option<String>, bool, String)> = tx
+        type Entry = (i64, Option<String>, bool, String, Option<PersonId>, Option<String>, bool);
+        let last: Option<Entry> = tx
             .query_row(
-                "SELECT id, name, trashed, faces FROM merge_log ORDER BY id DESC LIMIT 1",
+                "SELECT id, name, trashed, faces, kept, birth, lent FROM merge_log ORDER BY id DESC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let Some((entry, name, trashed, faces)) = last else { return Ok(None) };
+        let Some((entry, name, trashed, faces, kept, birth, lent)) = last else { return Ok(None) };
         // Le nom a pu être repris depuis : la personne revient alors sans nom.
         let name = match name {
             Some(name) if !tx.prepare("SELECT 1 FROM persons WHERE name = ?1")?.exists([&name])? => {
@@ -830,10 +870,17 @@ impl Catalog for SqliteCatalog {
             }
             _ => None,
         };
-        tx.execute("INSERT INTO persons(name, trashed) VALUES (?1, ?2)", params![name, trashed])?;
+        tx.execute("INSERT INTO persons(name, trashed, birth) VALUES (?1, ?2, ?3)", params![name, trashed, birth])?;
         let person = tx.last_insert_rowid();
+        if lent {
+            tx.execute("UPDATE persons SET birth = NULL WHERE id = ?1 AND birth IS ?2", params![kept, birth])?;
+        }
+        // Un visage parti ailleurs depuis la fusion reste où il est.
         for face in faces.split(',').filter_map(|id| id.parse::<FaceId>().ok()) {
-            tx.execute("UPDATE faces SET person_id = ?2 WHERE id = ?1 AND discarded = 0", [face, person])?;
+            tx.execute(
+                "UPDATE faces SET person_id = ?2 WHERE id = ?1 AND discarded = 0 AND (?3 IS NULL OR person_id = ?3)",
+                params![face, person, kept],
+            )?;
         }
         tx.execute("DELETE FROM merge_log WHERE id = ?1", [entry])?;
         tx.commit()?;
@@ -1788,6 +1835,24 @@ mod tests {
         let names: Vec<_> = people.iter().map(|p| (p.name.as_deref(), p.face_count)).collect();
         assert_eq!(names, vec![(Some("Paulette"), 1), (Some("Zoé"), 1)]);
         assert_eq!(catalog.undo_merge().unwrap(), None);
+    }
+
+    #[test]
+    fn an_undone_merge_gives_back_the_birth_and_leaves_the_faces_gone_elsewhere() {
+        let (mut catalog, paulette, zoe) = catalog();
+        catalog.name_person(zoe, "Zoé").unwrap();
+        catalog.set_birth(zoe, Some("2020-05-01")).unwrap();
+        let face = catalog.person_faces(zoe).unwrap()[0].id;
+        catalog.merge_persons(zoe, paulette, true).unwrap();
+        assert_eq!(catalog.birth(paulette).unwrap().as_deref(), Some("2020-05-01"));
+        let stranger = catalog.create_person().unwrap();
+        catalog.assign_faces(&[(face, stranger)]).unwrap();
+
+        let back = catalog.undo_merge().unwrap().unwrap();
+        assert_eq!(catalog.birth(back).unwrap().as_deref(), Some("2020-05-01"));
+        assert_eq!(catalog.birth(paulette).unwrap(), None);
+        assert_eq!(catalog.person_faces(stranger).unwrap().len(), 1);
+        assert!(catalog.person_faces(back).unwrap().is_empty());
     }
 
     #[test]

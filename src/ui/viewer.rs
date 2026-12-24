@@ -1,6 +1,7 @@
 //! Visionneuse : une photo par-dessus la grille, entière par défaut, avec zoom,
 //! déplacement, visages nommables et panneau de retouche ([`super::editor`]).
 
+use super::question::Leave;
 use super::palette::{ACTIVE, BACKGROUND, BAR, CARD, LINE, MUTED};
 use super::button::{button, Look};
 use super::Gallery;
@@ -74,6 +75,8 @@ pub struct Viewer {
     later: Vec<(Adjustments, Vec<Stroke>)>,
     /// Vrai quand glisser sur la photo passe la gomme.
     pub(super) erasing: bool,
+    /// Un calcul de gomme est en route : `erased` a un trait de retard.
+    erase_pending: bool,
     /// Vrai quand la gomme réinvente le fond avec un modèle au lieu d'étaler les alentours.
     pub(super) smart_erase: bool,
     /// Taille de la gomme, en millièmes de la largeur de l'image.
@@ -193,6 +196,7 @@ impl Viewer {
             earlier: Vec::new(),
             later: Vec::new(),
             erasing: false,
+            erase_pending: false,
             smart_erase: false,
             brush: 20,
             slider: None,
@@ -268,6 +272,7 @@ impl Gallery {
         viewer.current = id;
         viewer.source = None;
         viewer.erased = None;
+        viewer.erase_pending = false;
         viewer.strokes.clear();
         viewer.kept = (Adjustments::default(), 0);
         viewer.stroke = None;
@@ -386,7 +391,11 @@ impl Gallery {
                 viewer.earlier.push((viewer.adjustments, viewer.strokes.clone()));
                 viewer.later.clear();
                 viewer.strokes.push(stroke.clone());
-                (viewer.erased.clone().unwrap_or(source), vec![stroke])
+                match viewer.erase_pending {
+                    // L'image gommée attend encore un trait : on repart de la source.
+                    true => (source, viewer.strokes.clone()),
+                    false => (viewer.erased.clone().unwrap_or(source), vec![stroke]),
+                }
             }
             None => (source, viewer.strokes.clone()),
         };
@@ -396,12 +405,14 @@ impl Gallery {
         if smart && !strokes.is_empty() {
             viewer.message = Some("Effacement…".into());
         }
+        viewer.erase_pending = true;
         let library = self.library.clone();
         Self::background(cx, move || library.erase(&base, &strokes, smart), move |this, erased, cx| {
             // Photo changée ou autre trait passé entre-temps : résultat périmé.
             if this.viewer.current != id || this.viewer.strokes.len() != count {
                 return;
             }
+            this.viewer.erase_pending = false;
             if this.viewer.message.as_deref() == Some("Effacement…") {
                 this.viewer.message = None;
             }
@@ -457,11 +468,15 @@ impl Gallery {
 
     /// Lance le diaporama à partir de la photo affichée : les photos de la
     /// grille défilent seules. Le relancer le met en pause ou le reprend.
-    pub(super) fn toggle_slideshow(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, playing)) = &mut self.viewer.slideshow {
             *playing = !*playing;
             return cx.notify();
         }
+        self.leave_asking(Leave::Slideshow, window, cx);
+    }
+
+    fn start_slideshow(&mut self, cx: &mut Context<Self>) {
         self.leave_parallax(cx);
         self.leave_cutout(cx);
         self.leave_avatar(cx);
@@ -523,11 +538,46 @@ impl Gallery {
     /// Passe à la photo `next` (`None` : ferme la visionneuse), après accord
     /// si des retouches non enregistrées seraient perdues.
     pub(super) fn leave_to(&mut self, next: Option<MediaId>, window: &mut Window, cx: &mut Context<Self>) {
-        let viewer = &self.viewer;
-        match (viewer.adjustments, viewer.strokes.len()) != viewer.kept {
-            true => self.ask(super::question::Confirm::LeaveEdits(next), window, cx),
-            false => self.show(next, cx),
+        self.leave_asking(Leave::To(next), window, cx);
+    }
+
+    fn edits_unsaved(&self) -> bool {
+        (self.viewer.adjustments, self.viewer.strokes.len()) != self.viewer.kept
+    }
+
+    /// Fait `leave`, après accord si des retouches non enregistrées seraient perdues.
+    pub(super) fn leave_asking(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        match self.edits_unsaved() {
+            true => self.ask(super::question::Confirm::LeaveEdits(leave), window, cx),
+            false => self.leave(leave, cx),
         }
+    }
+
+    pub(super) fn leave(&mut self, leave: Leave, cx: &mut Context<Self>) {
+        match leave {
+            Leave::To(next) => self.show(next, cx),
+            Leave::Slideshow => {
+                if self.edits_unsaved() {
+                    self.show(self.viewer.current, cx);
+                }
+                self.start_slideshow(cx);
+            }
+            Leave::Similar(id) => {
+                self.show(None, cx);
+                self.scope = super::scope::Scope::All;
+                self.set_scope(super::scope::Scope::Similar(id), cx);
+            }
+            Leave::Quit => cx.quit(),
+        }
+    }
+
+    /// Fermeture de la fenêtre : acquise, sauf si des retouches attendent une réponse.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.edits_unsaved();
+        if unsaved {
+            self.ask(super::question::Confirm::LeaveEdits(Leave::Quit), window, cx);
+        }
+        !unsaved
     }
 
     /// Image à afficher et ses dimensions : la pleine définition, sinon la vignette.
@@ -578,7 +628,7 @@ impl Gallery {
             "escape" if self.viewer.avatar().is_some() => self.leave_avatar(cx),
             "escape" if self.viewer.slideshow.is_some() => self.stop_slideshow(cx),
             // Sur un bouton, Espace l'active déjà : ne pas basculer deux fois.
-            "space" if self.viewer.slideshow.is_some() && self.viewer.focus.is_focused(window) => self.toggle_slideshow(cx),
+            "space" if self.viewer.slideshow.is_some() && self.viewer.focus.is_focused(window) => self.toggle_slideshow(window, cx),
             "space" if self.viewer.slideshow.is_some() => {}
             "escape" => self.leave_to(None, window, cx),
             "delete" | "backspace" => self.ask_trash_of(self.viewer.current().into_iter().collect(), window, cx),
@@ -946,14 +996,12 @@ impl Gallery {
             )
             .child(
                 icon_button("slideshow", "play", "Diaporama à partir de cette photo")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_slideshow(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_slideshow(window, cx))),
             )
             .child(icon_button("similar", "images", "Photos qui ressemblent à celle-ci").on_click(cx.listener(
-                |this, _, _, cx| {
+                |this, _, window, cx| {
                     if let Some(id) = this.viewer.current() {
-                        this.show(None, cx);
-                        this.scope = super::scope::Scope::All;
-                        this.set_scope(super::scope::Scope::Similar(id), cx);
+                        this.leave_asking(Leave::Similar(id), window, cx);
                     }
                 },
             )))
@@ -996,7 +1044,7 @@ impl Gallery {
                 .px_2()
                 .child(
                     icon_button("slide-pause", if playing { "pause" } else { "play" }, "Pause ou reprise (Espace)")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_slideshow(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_slideshow(window, cx))),
                 )
                 .child(div().px_2().text_color(rgb(MUTED)).child(match position {
                     Some(position) => format!("{} / {}", position + 1, self.ids.len()),

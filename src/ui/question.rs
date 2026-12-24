@@ -12,8 +12,8 @@ use std::path::PathBuf;
 /// Geste à confirmer.
 #[derive(Clone)]
 pub(super) enum Confirm {
-    /// Quitter la photo retouchée pour une autre (`None` : fermer la visionneuse).
-    LeaveEdits(Option<MediaId>),
+    /// Quitter la photo retouchée.
+    LeaveEdits(Leave),
     DeleteAlbum(AlbumId),
     Trash(Vec<MediaId>),
     ForgetFolder(PathBuf),
@@ -21,6 +21,17 @@ pub(super) enum Confirm {
     Recompute(&'static str, &'static str),
     ResetFaces,
     DeleteModel(&'static str),
+}
+
+/// Ce qui fait quitter la photo affichée.
+#[derive(Clone, Copy)]
+pub(super) enum Leave {
+    /// Montrer une autre photo (`None` : fermer la visionneuse).
+    To(Option<MediaId>),
+    Slideshow,
+    /// Chercher les photos qui ressemblent à celle-ci.
+    Similar(MediaId),
+    Quit,
 }
 
 pub(super) struct Question {
@@ -42,7 +53,7 @@ impl Gallery {
     fn accept(&mut self, cx: &mut Context<Self>) {
         let Some(question) = self.question.take() else { return };
         match question.confirm {
-            Confirm::LeaveEdits(next) => self.show(next, cx),
+            Confirm::LeaveEdits(leave) => self.leave(leave, cx),
             Confirm::DeleteAlbum(album) => self.delete_album(album, cx),
             Confirm::Trash(ids) => self.trash(ids, cx),
             Confirm::ForgetFolder(root) => self.remove_root(root, cx),

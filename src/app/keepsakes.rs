@@ -104,8 +104,17 @@ pub struct Sent {
     pub skipped: usize,
 }
 
+/// `name` sans ce qu'un nom de fichier refuse sous Windows : `<>:"/\|?*`,
+/// caractères de contrôle, point ou espace final.
+fn file_name(name: &str) -> String {
+    let clean: String = name.chars().map(|letter| if letter.is_control() || "<>:\"/\\|?*".contains(letter) { ' ' } else { letter }).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean.trim_end_matches(['.', ' ']);
+    if clean.is_empty() { "Portraits".to_string() } else { clean.to_string() }
+}
+
 impl Library {
-    /// Nom de `person` pour un titre ou un nom de fichier.
+    /// Nom de `person` pour un titre.
     fn person_name(&self, person: PersonId) -> Result<String> {
         let people = self.catalog()?.people(false)?;
         let name = people.into_iter().find(|known| known.id == person).and_then(|known| known.name);
@@ -167,7 +176,7 @@ impl Library {
         }
         self.set_task(None);
         let name = self.person_name(person)?;
-        let path = self.free_path(&folder.join(format!("{name} au fil des ans.html")))?;
+        let path = self.free_path(&folder.join(format!("{} au fil des ans.html", file_name(&name))))?;
         self.images.save_years(&format!("{name} au fil des ans"), &frames, &path)?;
         Ok(path)
     }
@@ -197,7 +206,7 @@ impl Library {
             photos.push(photo.map(|(picture, face)| calendar::photo(&picture, face)));
         }
         self.set_task(None);
-        let path = self.free_path(&folder.join(format!("Calendrier {year} {}.pdf", self.person_name(person)?)))?;
+        let path = self.free_path(&folder.join(format!("Calendrier {year} {}.pdf", file_name(&self.person_name(person)?))))?;
         self.images.save_calendar(year, &photos, &path)?;
         Ok(path)
     }
@@ -264,7 +273,7 @@ impl Library {
         let whole = draft.plan.whole();
         let tiles = self.tiles(&draft.media, &draft.plan.shown(whole), side, true)?;
         let made = draft.plan.draw(whole, side, |at| tiles.get(&at));
-        let path = self.free_path(&folder.join(format!("Mosaïque {}.jpg", self.person_name(draft.person)?)))?;
+        let path = self.free_path(&folder.join(format!("Mosaïque {}.jpg", file_name(&self.person_name(draft.person)?))))?;
         self.images.save_jpeg(&made, &path)?;
         Ok(path)
     }
@@ -291,7 +300,7 @@ impl Library {
                 (Some(day), Some(hour), Some(minute), Some(second)) => format!("{day} {hour}h{minute}m{second} "),
                 _ => String::new(),
             };
-            let written = self.free_path(&folder.join(format!("{stamp}{name}.jpg"))).and_then(|path| self.images.save_jpeg(&picture, &path));
+            let written = self.free_path(&folder.join(format!("{stamp}{}.jpg", file_name(&name)))).and_then(|path| self.images.save_jpeg(&picture, &path));
             match written {
                 Ok(()) => copied.push(*id),
                 // Dossier plein ou retiré : on s'arrête, ce qui est copié reste noté.
@@ -308,5 +317,18 @@ impl Library {
             Some(err) if copied.is_empty() => Err(err),
             _ => Ok(sent),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_name;
+
+    #[test]
+    fn a_name_becomes_a_file_name_windows_accepts() {
+        assert_eq!(file_name("Zoé : bébé ?"), "Zoé bébé");
+        assert_eq!(file_name("a/b\\c."), "a b c");
+        assert_eq!(file_name(" ?. "), "Portraits");
+        assert_eq!(file_name("Paulette"), "Paulette");
     }
 }

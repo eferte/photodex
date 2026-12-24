@@ -282,10 +282,13 @@ impl Gallery {
         let copied = self.library.media_paths(ids).and_then(|paths| clipboard::put_files(&paths, cx));
         match copied {
             Ok(()) => {
-                self.tell(format!(
-                    "{} dans le presse-papiers : collez dans l'Explorateur, un message ou une autre application.",
-                    super::words::count(ids.len(), "photo copiée")
-                ));
+                self.tell(match clipboard::FILES {
+                    true => format!(
+                        "{} dans le presse-papiers : collez dans l'Explorateur, un message ou une autre application.",
+                        super::words::count(ids.len(), "photo copiée")
+                    ),
+                    false => format!("{} dans le presse-papiers, en texte.", super::words::count(ids.len(), "chemin copié")),
+                });
             }
             Err(err) => self.report("La copie", &err),
         }

@@ -160,6 +160,7 @@ impl Gallery {
             }
             this.picks.picked.retain(|id| !gone.contains(id));
             this.picks.anchor = None;
+            this.leave_groups(&gone);
             let gone = words::count(gone.len(), "photo");
             this.tell(match failure {
                 Some(err) => format!("{gone} à la corbeille. Échec pour le reste : {}", words::said(&err)),

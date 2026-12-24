@@ -48,6 +48,7 @@ impl Gallery {
         self.scope = scope;
         self.uncover_grid(cx);
         self.marks.clear();
+        self.groups.clear();
         self.paths.clear();
         self.search.input.text.clear();
         self.clear_picks(cx);
@@ -91,6 +92,7 @@ impl Gallery {
                 Ok((groups, paths)) => {
                     if matches!(scope, Scope::Bursts | Scope::Copies) {
                         this.marks = marks(&groups);
+                        this.groups = groups.clone();
                     }
                     this.paths = paths.iter().map(|(id, path)| (*id, path.display().to_string().into())).collect();
                     this.search.results = Some(groups.concat());
@@ -439,6 +441,24 @@ fn tail(path: &Path) -> String {
     }
 }
 
+impl Gallery {
+    /// Retire `gone` des rafales affichées : la première photo restante de chacune devient la meilleure.
+    pub(super) fn leave_groups(&mut self, gone: &[MediaId]) {
+        if self.groups.is_empty() {
+            return;
+        }
+        self.groups = remaining(std::mem::take(&mut self.groups), gone);
+        self.marks = marks(&self.groups);
+        self.search.results = Some(self.groups.concat());
+    }
+}
+
+/// `groups` sans les photos `gone` ; une photo restée seule n'est plus un groupe.
+fn remaining(groups: Vec<Vec<MediaId>>, gone: &[MediaId]) -> Vec<Vec<MediaId>> {
+    let kept = groups.into_iter().map(|group| group.into_iter().filter(|id| !gone.contains(id)).collect::<Vec<_>>());
+    kept.filter(|group| group.len() > 1).collect()
+}
+
 /// Place de chaque photo dans les rafales `groups`, dont la première est la meilleure.
 fn marks(groups: &[Vec<MediaId>]) -> HashMap<MediaId, Mark> {
     let marked = groups.iter().enumerate().flat_map(|(group, ids)| {
@@ -456,5 +476,12 @@ mod tests {
         let marks = marks(&[vec![1, 2], vec![3], vec![4, 5]]);
         assert!(marks[&1].best && !marks[&2].best && marks[&3].best && marks[&4].best);
         assert!(!marks[&1].odd && marks[&3].odd && !marks[&5].odd);
+    }
+
+    #[test]
+    fn a_trashed_best_hands_its_medal_to_the_next_and_a_lone_photo_leaves() {
+        let left = remaining(vec![vec![1, 2, 3], vec![4, 5]], &[1, 4]);
+        assert_eq!(left, [vec![2, 3]]);
+        assert!(marks(&left)[&2].best);
     }
 }

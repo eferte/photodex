@@ -33,6 +33,9 @@ pub fn pasteable(cx: &App) -> Option<Pasteable> {
     image
 }
 
+/// Vrai si [`put_files`] copie les fichiers eux-mêmes ; sinon, leurs chemins en texte.
+pub const FILES: bool = cfg!(windows);
+
 /// Met les fichiers `paths` dans le presse-papiers, prêts à coller dans
 /// l'Explorateur ; leurs chemins y sont aussi, en texte.
 pub fn put_files(paths: &[PathBuf], cx: &mut App) -> anyhow::Result<()> {

@@ -197,6 +197,24 @@ fn borrow_console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS).ok() };
 }
 
+/// Dit pourquoi l'application ne démarre pas : sans console, une erreur écrite resterait invisible.
+fn alert(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::HSTRING;
+        // SAFETY: les deux chaînes vivent jusqu'au retour de l'appel.
+        unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from("Photodex"), MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let quoted = message.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display alert \"Photodex\" message \"{quoted}\" as critical");
+        let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     borrow_console();
@@ -220,6 +238,7 @@ fn main() {
     analyzers.push(Box::new(faces.clone()));
     analyzers.push(Box::new(adapters::ocr::TextReader::new(&models)));
     let db_path = locations.index;
+    let index = db_path.clone();
     let library = app::Library::new(
         Box::new(move || Ok(Box::new(SqliteCatalog::open(&db_path)?) as Box<dyn Catalog>)),
         Box::new(LocalFiles),
@@ -324,6 +343,14 @@ fn main() {
         library.add_roots(args.iter().map(absolute).collect());
     }
 
+    if let Err(err) = library.catalog() {
+        return alert(&format!(
+            "Photodex ne peut pas ouvrir son index :\n{}\n\n{err:#}\n\nRebranchez le disque qui le porte, puis relancez Photodex. Pour revenir à l'emplacement d'origine, retirez la ligne « index= » du fichier {}.",
+            index.display(),
+            data_dir.join("emplacements.txt").display()
+        ));
+    }
+
     // Mesure du poste à part, pour ne pas retarder l'ouverture de la fenêtre.
     let measured = library.clone();
     std::thread::spawn(move || measured.set_machine(adapters::machine::measure()));
@@ -345,7 +372,12 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| ui::Gallery::new(library, cx).expect("ouverture du catalogue")),
+            |window, cx| {
+                let gallery = cx.new(|cx| ui::Gallery::new(library, cx).expect("ouverture du catalogue"));
+                let asked = gallery.clone();
+                window.on_window_should_close(cx, move |window, cx| asked.update(cx, |gallery, cx| gallery.may_close(window, cx)));
+                gallery
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
